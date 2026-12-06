@@ -22,7 +22,7 @@ High-level direction for the project: what's planned, why, and roughly when. Thi
 | v0.24.1 | Patch: summary rendering, all-marker titles, import-key route guards | Shipped (2026-09-03) |
 | v0.24.2 | Hotfix: refreshed CA trust stores (eMudhra CA compromise) | Shipped (2026-10-22) |
 | v0.24.3 | Hotfix: patched Brotli decoder (Broccoli2Shell, CVE-2026-111497) | Shipped (2026-10-25) |
-| v0.24.4 | Hotfix: show Audible's real reason when a download fails (e.g. license denied) | In progress |
+| v0.24.4 | Hotfix: show Audible's real reason when a download fails (e.g. license denied) | Shipped (2026-12-06) |
 | v0.25.0 | Full Libation `<tag>` naming engine + chapter-timestamp parity | Planned |
 | v0.26.0 | Multiple Audible accounts / profiles | Planned |
 | v0.27.0 | Faster / event-driven library sync | Planned |
@@ -34,9 +34,10 @@ see the changelog). **v0.24.2** shipped 2026-10-22, a security hotfix: an image 
 the fixed CA bundles after the eMudhra intermediate-CA compromise, with a certifi floor so the fix can't
 regress (issue #60). **v0.24.3** shipped 2026-10-25, a security hotfix: an image rebuild that picks up
 Debian's patched Brotli decoder (Broccoli2Shell, CVE-2026-111497), with a build-time floor check so the
-fix can't regress (issue #64). **v0.24.4** is a hotfix in progress (scoped 2026-12-06 from a user
-bug report): when Audible refuses a download, for example a subscription loan with no download
-license, the failure now says why instead of a generic "missing files" error (issue #66). **v0.25.0** (the Libation `<tag>` naming engine + chapter-timestamp
+fix can't regress (issue #64). **v0.24.4** shipped 2026-12-06, a hotfix from a user
+bug report: when Audible refuses a download, for example a monthly rental with no download
+license, the failure now says why instead of a generic "missing files" error, the UI flags it as a
+"License error" with an explanation, and logs no longer carry decryption keys (issue #66). **v0.25.0** (the Libation `<tag>` naming engine + chapter-timestamp
 parity) is next up.
 
 ---

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.4] - 2026-12-06
+
 ### Security
 - **Logs are safe to share:** The log blanks out your Audible customer number and no longer records the decryption keys used for your books, so you can attach it to a bug report without worry. Earlier versions wrote those keys to the log when a conversion attempt failed, so a log from before this update may still contain them: press **Clear** on the log before sharing an older one.
 
