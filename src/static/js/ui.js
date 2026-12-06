@@ -31,19 +31,19 @@ window.showLicenseErrorHelp = function (titles) {
         intro =
             paragraph("Audible refused to grant a download license for these titles:") +
             `<ul style="display: inline-block; text-align: left; margin: 0 0 0.8em">${items}</ul>` +
-            paragraph("This almost always means they aren't owned in your Audible library.");
+            paragraph("This usually means they aren't owned in your Audible library.");
     } else {
         const title = list.length ? window.escapeHtml(list[0]) : "this title";
         intro = paragraph(
-            `Audible refused to grant a download license for <strong>${title}</strong>. This almost always means the title isn't owned in your Audible library.`,
+            `Audible refused to grant a download license for <strong>${title}</strong>. This usually means the title isn't owned in your Audible library.`,
         );
     }
     const body =
         intro +
         paragraph(
             plural
-                ? "This happens with titles you can listen to without owning them, such as monthly rentals or subscription titles. They can be streamed in the Audible app, but Audible won't hand out a download for them."
-                : "This happens with titles you can listen to without owning them, such as a monthly rental or a subscription title. They can be streamed in the Audible app, but Audible won't hand out a download for them.",
+                ? "This happens with titles you can listen to without owning them, such as monthly rentals. Audible lets you stream them in the app but won't hand out a download for them."
+                : "This happens with titles you can listen to without owning them, such as a monthly rental. Audible lets you stream them in the app but won't hand out a download for them.",
         ) +
         paragraph(
             plural

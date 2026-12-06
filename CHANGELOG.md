@@ -8,10 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
-- **Logs are safe to share:** The log no longer records your Audible customer number or the decryption keys used for your books, so you can attach it to a bug report without worry. Earlier versions wrote the keys to the log when a conversion attempt failed.
+- **Logs are safe to share:** The log blanks out your Audible customer number and no longer records the decryption keys used for your books, so you can attach it to a bug report without worry. Earlier versions wrote those keys to the log when a conversion attempt failed, so a log from before this update may still contain them: press **Clear** on the log before sharing an older one.
 
 ### Added
-- **Clear alert for books you don't own:** When a download fails because Audible won't grant a download license, which almost always means the title isn't owned in your library (for example a monthly rental or a subscription title rather than a purchase), a popup now explains what happened and how to fix it: buy the title, make sure it shows as purchased, then sync and download again. The book's card and the download panel show "License error" with a small (?) button that brings the explanation back up at any time.
+- **Clear alert for books you don't own:** When a download fails because Audible won't grant a download license, which usually means the title isn't owned in your library (for example a monthly rental rather than a purchase), a popup now explains what happened and how to fix it: buy the title, make sure it shows as purchased, then sync and download again. The book's card and the download panel show "License error" with a small (?) button that brings the explanation back up at any time.
 
 ### Fixed
 - **Failed downloads now say why:** When Audible refused to hand over a book, the download failed with only a vague "missing one or more critical files" message, and the log gave no clue either. The failure message and the log now show Audible's own reason, so a failed download can be understood without digging inside the container.

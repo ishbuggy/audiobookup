@@ -112,7 +112,7 @@ Either way, you can typically fix it by filtering the Dashboard for that status 
 
 ### Download fails with "License error"
 
-If a book's status reads **License error** (with a small **(?)** button next to it, on the book's card and in the download panel), Audible refused to grant a download license. This almost always means you don't own the title. A monthly rental or a subscription title can sit in your library without being a purchase, and Audible only licenses downloads for books you own.
+If a book's status reads **License error** (with a small **(?)** button next to it, on the book's card and in the download panel), Audible refused to grant a download license. This usually means you don't own the title. A monthly rental, for example, sits in your library and can be streamed in the Audible app, but it isn't a purchase, and Audible won't license a download for it.
 
 To fix it:
 
@@ -120,7 +120,7 @@ To fix it:
 2. Check on Audible that it now shows as purchased, not as a rental or subscription title.
 3. Run a **Sync Library** in AudioBookup, then click **Download** on the book again.
 
-Click **(?)** at any time to see this explanation again. When a download job finishes with license errors, a popup also lists the affected titles once. The book's detail view and `app.log` show Audible's own reason (for example, "License not granted"). Your Audible customer number is blanked out of the log, so it is safe to share in a bug report.
+Click **(?)** at any time to see this explanation again. When a download job finishes with license errors, a popup also lists the affected titles once. The book's detail view and `app.log` show Audible's own reason (for example, "License not granted"). Your Audible customer number is blanked out of the log, so it is safe to share in a bug report. Logs written before v0.24.4 may contain decryption keys, so press **Clear** on the log before sharing an older one.
 
 ## Diagnostics
 

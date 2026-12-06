@@ -502,6 +502,10 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
     for attempt_idx, (dl_flag, strategy_name) in enumerate(download_strategies):
         log.info(f"PREPARE ({asin}): Attempting download using strategy: {strategy_name}")
         _yield_progress(asin, f"Downloading ({strategy_name})...", 5, job_id)
+        # Set once the missing-files check below passes (audio, cover and
+        # chapters all on disk). A failure after that point is the real cause,
+        # so an earlier strategy's license denial must not replace it.
+        attempt_reached_audio = False
 
         try:
             # --- 1. Download Book Files ---
@@ -666,6 +670,7 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
                     if _is_license_denial(error_line):
                         message += _LICENSE_DENIED_HINT
                 raise FileNotFoundError(message)
+            attempt_reached_audio = True
 
             # Determine Keys
             current_decryption_args = []
@@ -681,7 +686,10 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
                 )
                 raw_output = res.stdout.strip()
                 match = re.search(r"([a-fA-F0-9]{8})$", raw_output)
-                activation_bytes = match.group(1) if match else raw_output.splitlines()[-1].strip()
+                # An empty reply has no last line; leave it empty so it takes the
+                # same "could not parse" path below instead of an IndexError.
+                output_lines = raw_output.splitlines()
+                activation_bytes = match.group(1) if match else (output_lines[-1].strip() if output_lines else "")
                 if not activation_bytes or len(activation_bytes) != 8:
                     # The output may hold the account-wide bytes in a shape the
                     # regex missed, so it never goes into the log or the reason;
@@ -903,7 +911,14 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
             if attempt_idx == len(download_strategies) - 1:
                 log.error(f"PREPARE ({asin}): All download strategies exhausted. Last error: {reason}")
                 final_reason = reason
-                if license_denied_reason is not None and classify_failure(reason) != LICENSE_DENIED:
+                # Only when the last strategy failed before the audio was on
+                # disk: once it got that far, Audible did hand out a download,
+                # and its own later failure is what the user needs to see.
+                if (
+                    license_denied_reason is not None
+                    and not attempt_reached_audio
+                    and classify_failure(reason) != LICENSE_DENIED
+                ):
                     log.info(f"PREPARE ({asin}): Reporting the earlier strategy's license denial instead.")
                     final_reason = license_denied_reason
                 return None, f"Download/preparation failed: {final_reason}"

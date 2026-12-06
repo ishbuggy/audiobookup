@@ -529,6 +529,55 @@ class TestExitZeroMissingFiles:
         assert aax_failed and aax_failed[0].levelno == logging.WARNING
         assert "Can not get download url" in aax_failed[0].getMessage()
 
+    def test_aax_failure_after_the_audio_arrived_replaces_the_aaxc_denial(self, tmp_path, caplog):
+        # REVIEW W1: AAXC exits 0 having printed the license denial, with no
+        # audio. AAX then downloads the .aax, cover and chapters, so Audible did
+        # hand out a download, and fails later at the activation-bytes parse.
+        # That later failure is the real cause and is returned as is.
+        def _download_proc(stdout_text):
+            proc = mock.MagicMock()
+            proc.stderr.readline.side_effect = [""]
+            proc.stdout.read.return_value = stdout_text
+            proc.wait.return_value = 0
+            return proc
+
+        temp_dir = str(tmp_path)
+        aaxc_entries = [_FakeDirEntry(f"{temp_dir}/cover.jpg"), _FakeDirEntry(f"{temp_dir}/chapters.json")]
+        aax_entries = [_FakeDirEntry(f"{temp_dir}/book.aax"), *aaxc_entries]
+        procs = [_download_proc(_LICENSE_DENIED_OUTPUT), _download_proc("")]
+        current = {"entries": aaxc_entries}
+
+        def _popen(*_args, **_kwargs):
+            # The second download (AAX) is the one whose files are all present.
+            if len(procs) == 1:
+                current["entries"] = aax_entries
+            return procs.pop(0)
+
+        metadata = subprocess.CompletedProcess(["audible", "api"], 0, '{"item": {"runtime_length_min": 60}}', "")
+        activation = subprocess.CompletedProcess(["audible", "activation-bytes"], 0, "not activation bytes\n", "")
+        with (
+            caplog.at_level(logging.DEBUG),
+            mock.patch.object(ccl, "load_settings", return_value={}),
+            mock.patch.object(ccl.subprocess, "Popen", side_effect=_popen) as popen,
+            mock.patch.object(ccl, "_run_registered", side_effect=[metadata, metadata, activation]),
+            mock.patch.object(ccl.process_registry, "register"),
+            mock.patch.object(ccl.process_registry, "unregister"),
+            mock.patch.object(ccl.os, "scandir", side_effect=lambda _d: iter(current["entries"])),
+            mock.patch.object(ccl, "_yield_progress"),
+        ):
+            result = ccl.prepare_book_assets("B0GYSSSJ5C", 1, temp_dir)
+
+        assert popen.call_count == 2  # AAX was still attempted
+        assert result == (
+            None,
+            "Download/preparation failed: Could not parse valid activation bytes from audible-cli's output.",
+        )
+        assert classify_failure(result[1]) != LICENSE_DENIED
+        assert "Reporting the earlier strategy's license denial instead." not in caplog.text
+        # The AAXC denial is still logged at WARNING as that strategy's failure.
+        aaxc_failed = [r for r in caplog.records if "Download strategy AAXC (Fast) failed:" in r.getMessage()]
+        assert aaxc_failed and "License not granted" in aaxc_failed[0].getMessage()
+
     def test_no_error_line_gives_plain_missing_files_reason(self, tmp_path):
         stdout = "The download ended with the following result:\nNew chapter files: 1\nNew cover files: 1\n"
         result, popen = self._run(tmp_path, stdout)
@@ -752,6 +801,45 @@ class TestDecryptSecretsNeverLogged:
         assert self.ACTIVATION_BYTES not in caplog.text
         assert "some trailing line" not in caplog.text
         assert "(2 lines, " in caplog.text
+
+    @pytest.mark.parametrize("raw", ["", "  \n\t\n"])
+    def test_empty_activation_bytes_reply_takes_the_parse_failure_path(self, tmp_path, caplog, raw):
+        # REVIEW M1: an empty (or whitespace-only) reply has no last line to
+        # fall back on; it must give the clear parse failure, not an IndexError.
+        temp_dir = str(tmp_path)
+
+        def _download_proc():
+            proc = mock.MagicMock()
+            proc.stderr.readline.side_effect = [""]
+            proc.stdout.read.return_value = ""
+            proc.wait.return_value = 0
+            return proc
+
+        metadata = subprocess.CompletedProcess(["audible", "api"], 0, '{"item": {"runtime_length_min": 60}}', "")
+        activation = subprocess.CompletedProcess(["audible", "activation-bytes"], 0, raw, "")
+        entries = [
+            _FakeDirEntry(f"{temp_dir}/book.aax"),
+            _FakeDirEntry(f"{temp_dir}/cover.jpg"),
+            _FakeDirEntry(f"{temp_dir}/chapters.json"),
+        ]
+        with (
+            caplog.at_level(logging.DEBUG),
+            mock.patch.object(ccl, "load_settings", return_value={}),
+            mock.patch.object(ccl.subprocess, "Popen", side_effect=[_download_proc(), _download_proc()]),
+            mock.patch.object(ccl, "_run_registered", side_effect=[metadata, activation] * 2),
+            mock.patch.object(ccl.process_registry, "register"),
+            mock.patch.object(ccl.process_registry, "unregister"),
+            mock.patch.object(ccl.os, "scandir", side_effect=lambda _d: iter(entries)),
+            mock.patch.object(ccl, "_yield_progress"),
+        ):
+            result = ccl.prepare_book_assets("B0X", 1, temp_dir)
+
+        assert result == (
+            None,
+            "Download/preparation failed: Could not parse valid activation bytes from audible-cli's output.",
+        )
+        assert "list index out of range" not in caplog.text
+        assert "(0 lines, 0 characters)" in caplog.text
 
 
 class TestRunRegistered:
