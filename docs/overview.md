@@ -42,7 +42,7 @@ Every book in your library shows one of four statuses:
 - **Downloaded:** The book has been successfully converted and is on disk.
 - **New:** The book is in your Audible library but hasn't been downloaded yet.
 - **Missing:** The book was downloaded previously, but its file can no longer be found (for example, it was moved or deleted outside the app). A Deep Sync is what notices this and sets the status. The Verify Files tool spots a vanished file too, but flags it as **Error** rather than Missing.
-- **Error:** The most recent download or conversion attempt failed. Details are available in the book's detail view and the activity log.
+- **Error:** The most recent download or conversion attempt failed. Details are available in the book's detail view and the activity log. If Audible refused the download license for a book you don't own, the card shows **License error** with a **(?)** button that explains why. See [troubleshooting.md](troubleshooting.md#download-fails-with-license-error).
 
 ## The automation loop
 
