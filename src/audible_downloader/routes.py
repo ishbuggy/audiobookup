@@ -436,7 +436,7 @@ def get_active_job():
     if job_type == "DOWNLOAD":
         item_rows = con.execute(
             """
-            SELECT i.asin, i.status, a.title, a.author
+            SELECT i.asin, i.status, a.title, a.author, a.error_code
             FROM job_items i JOIN audiobooks a ON i.asin = a.asin
             WHERE i.job_id = ?
         """,

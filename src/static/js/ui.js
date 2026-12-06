@@ -12,6 +12,47 @@ window.escapeHtml = function (value) {
         .replaceAll("'", "&#39;");
 };
 
+// --- License Error Explanation ---
+// One shared explanation for a download Audible refused to license (the book's
+// error_code is LICENSE_DENIED): used by the job-finished modal, the (?) button
+// on a library card, and the (?) button in the job panel, so all three say the
+// same thing. `titles` is an array; every title is escaped because the alert
+// renders HTML. #custom-alert-message is a <p>, so paragraphs are block spans
+// rather than nested <p> elements. history.html has no custom-alert modal, and
+// showCustomAlert itself returns early when the modal elements are missing, so
+// this quietly does nothing there.
+window.showLicenseErrorHelp = function (titles) {
+    const list = (Array.isArray(titles) ? titles : [titles]).filter((title) => title);
+    const paragraph = (html) => `<span style="display: block; margin-bottom: 0.8em">${html}</span>`;
+    const plural = list.length > 1;
+    let intro;
+    if (plural) {
+        const items = list.map((title) => `<li><strong>${window.escapeHtml(title)}</strong></li>`).join("");
+        intro =
+            paragraph("Audible refused to grant a download license for these titles:") +
+            `<ul style="display: inline-block; text-align: left; margin: 0 0 0.8em">${items}</ul>` +
+            paragraph("This almost always means they aren't owned in your Audible library.");
+    } else {
+        const title = list.length ? window.escapeHtml(list[0]) : "this title";
+        intro = paragraph(
+            `Audible refused to grant a download license for <strong>${title}</strong>. This almost always means the title isn't owned in your Audible library.`,
+        );
+    }
+    const body =
+        intro +
+        paragraph(
+            plural
+                ? "This happens with titles you can listen to without owning them, such as monthly rentals or subscription titles. They can be streamed in the Audible app, but Audible won't hand out a download for them."
+                : "This happens with titles you can listen to without owning them, such as a monthly rental or a subscription title. They can be streamed in the Audible app, but Audible won't hand out a download for them.",
+        ) +
+        paragraph(
+            plural
+                ? "To download them, purchase the titles on Audible (with money or credits) and check that they show as purchased, not as rentals or subscription titles. Then run a sync and download them again."
+                : "To download it, purchase the title on Audible (with money or a credit) and check that it shows as purchased, not as a rental or subscription title. Then run a sync and download it again.",
+        );
+    window.showCustomAlert(body, '<i class="fas fa-lock" style="color: #dc3545;"></i> License error');
+};
+
 // This ensures that the script does not run until the entire HTML document has been loaded and parsed.
 document.addEventListener("DOMContentLoaded", () => {
     // --- Custom Alert Logic (Now safe) ---

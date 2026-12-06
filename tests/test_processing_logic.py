@@ -2326,9 +2326,29 @@ class TestOnceOnlyFailureReport:
         assert con.execute.call_count == 1
         sql, params = con.execute.call_args.args
         assert "retry_count = COALESCE(retry_count, 0) + 1" in sql
-        assert params == ("A chapter chunk failed to encode.", "B0OURS")
+        assert params == ("A chapter chunk failed to encode.", None, "B0OURS")
         progress.assert_called_once()
         assert progress.call_args.args[1] == "Failed!"
+
+    def test_license_denial_writes_error_code_and_announces_it(self):
+        # The license failure class is stored beside the message (status stays
+        # ERROR) and rides on the "Failed!" job_update so the panel can explain it.
+        message = (
+            "Download/preparation failed: Missing one or more critical files after download (audio missing). "
+            "audible-cli reported: error: License not granted to customer [redacted] for asin [B0OURS]"
+        )
+        con, progress = self._report(message)
+        sql, params = con.execute.call_args.args
+        assert "status = 'ERROR'" in sql
+        assert "error_code = ?" in sql
+        assert params == (message, "LICENSE_DENIED", "B0OURS")
+        progress.assert_called_once()
+        assert progress.call_args.kwargs == {"error_code": "LICENSE_DENIED"}
+
+    def test_generic_failure_writes_null_error_code(self):
+        con, progress = self._report("Final merge of chapter chunks failed.")
+        assert con.execute.call_args.args[1] == ("Final merge of chapter chunks failed.", None, "B0OURS")
+        assert progress.call_args.kwargs == {"error_code": None}
 
     def test_later_chunk_failures_are_not_recorded_again(self):
         # The echo: the remaining chunks die against the deleted temp dir and
@@ -2340,7 +2360,7 @@ class TestOnceOnlyFailureReport:
             "Final merge of chapter chunks failed.",
         )
         assert con.execute.call_count == 1
-        assert con.execute.call_args.args[1] == ("A chapter chunk failed to encode.", "B0OURS")
+        assert con.execute.call_args.args[1] == ("A chapter chunk failed to encode.", None, "B0OURS")
         progress.assert_called_once()
 
     def test_direct_failure_write_after_a_step_failure_is_suppressed(self):
@@ -2358,7 +2378,7 @@ class TestOnceOnlyFailureReport:
             processor._fail_or_cancel("A chapter chunk failed to encode.")
             processor._update_db_on_failure("A critical error occurred: teardown blew up")
         assert con.execute.call_count == 1
-        assert con.execute.call_args.args[1] == ("A chapter chunk failed to encode.", "B0OURS")
+        assert con.execute.call_args.args[1] == ("A chapter chunk failed to encode.", None, "B0OURS")
         progress.assert_called_once()
 
     def test_the_latch_is_per_run_not_global(self):
@@ -2392,7 +2412,7 @@ class TestOnceOnlyFailureReport:
             processor._update_db_on_failure("MP3 encode failed.")
 
         assert con.execute.call_count == 2
-        assert con.execute.call_args.args[1] == ("A critical error occurred: timed out", "B0OURS")
+        assert con.execute.call_args.args[1] == ("A critical error occurred: timed out", None, "B0OURS")
         progress.assert_called_once()
 
     def test_concurrent_reporters_still_produce_exactly_one_write(self):
@@ -2432,7 +2452,7 @@ class TestOnceOnlyFailureReport:
             for thread in threads:
                 thread.join()
 
-        assert writes == [("A chapter chunk failed to encode.", "B0OURS")]
+        assert writes == [("A chapter chunk failed to encode.", None, "B0OURS")]
 
 
 class TestPostTimeoutMp3Finalize:

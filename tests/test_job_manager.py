@@ -1,5 +1,6 @@
 # tests/test_job_manager.py
 
+import json
 from contextlib import nullcontext
 from threading import Event
 from unittest import mock
@@ -72,8 +73,8 @@ def _download_con(asins):
 
     def execute(sql, params=None):
         cursor = mock.MagicMock()
-        if "SELECT asin, status FROM job_items" in sql:
-            cursor.fetchall.return_value = [{"asin": asin, "status": "COMPLETED"} for asin in asins]
+        if "SELECT i.asin, i.status, a.error_code FROM job_items" in sql:
+            cursor.fetchall.return_value = [{"asin": asin, "status": "COMPLETED", "error_code": None} for asin in asins]
         elif "SELECT asin FROM job_items" in sql:
             cursor.fetchall.return_value = [{"asin": asin} for asin in asins]
         elif "SELECT status FROM job_items" in sql:
@@ -166,3 +167,42 @@ class TestRetryCountResetIsManualOnly:
         # The scheduler passes no ASINs; the books it ends up processing keep
         # whatever retry_count they arrived with.
         assert self._reset_asins(None, auto_books=[{"asin": "B001"}, {"asin": "B002"}]) is None
+
+
+class TestJobFinishedErrorCode:
+    """License error UI: the job_finished items carry error_code, but only for a
+    FAILED item; a stale code on a cancelled or completed book is not sent."""
+
+    def test_items_carry_error_code_for_failed_items_only(self):
+        con = _download_con(["B001", "B002", "B003"])
+        base_execute = con.execute.side_effect
+
+        def execute(sql, params=None):
+            if "SELECT i.asin, i.status, a.error_code FROM job_items" in sql:
+                assert "LEFT JOIN audiobooks" in sql
+                cursor = mock.MagicMock()
+                cursor.fetchall.return_value = [
+                    {"asin": "B001", "status": "FAILED", "error_code": "LICENSE_DENIED"},
+                    {"asin": "B002", "status": "FAILED", "error_code": None},
+                    {"asin": "B003", "status": "CANCELLED", "error_code": "LICENSE_DENIED"},
+                ]
+                return cursor
+            return base_execute(sql, params)
+
+        con.execute.side_effect = execute
+        with (
+            mock.patch.object(job_manager, "get_db_connection", return_value=con),
+            mock.patch.object(job_manager, "load_settings", return_value={}),
+            mock.patch.object(job_manager, "BookProcessor"),
+            mock.patch.object(job_manager.announcer, "announce") as announce,
+        ):
+            job_manager.download_worker(1, nullcontext(), Event(), None)
+
+        finished = [c.args[0] for c in announce.call_args_list if c.args[0].startswith("event: job_finished")]
+        assert len(finished) == 1
+        payload = json.loads(finished[0].split("data: ", 1)[1])
+        assert payload["items"] == [
+            {"asin": "B001", "status": "FAILED", "error_code": "LICENSE_DENIED"},
+            {"asin": "B002", "status": "FAILED", "error_code": None},
+            {"asin": "B003", "status": "CANCELLED", "error_code": None},
+        ]

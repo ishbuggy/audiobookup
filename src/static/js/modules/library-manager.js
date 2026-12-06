@@ -136,6 +136,24 @@ function buildDuplicateBadgeHTML(book) {
         : "";
 }
 
+// Status pill markup, shared by every view. A book Audible refused to license
+// (status ERROR + error_code LICENSE_DENIED) reads "License error" instead of
+// "ERROR" and gets a (?) button that opens the shared explanation; the pill keeps
+// its status-ERROR class so the colours, the filter and the stats are unchanged.
+// The button's click is caught by modal-manager.js via `data-license-help`
+// before the card's detail-modal handler sees it. The `.license-status` wrapper
+// keeps pill and button on one line in the grid's column layout. Every other
+// book renders exactly as before.
+function buildStatusPillHTML(book, esc) {
+    if (book.status === "ERROR" && book.error_code === "LICENSE_DENIED") {
+        return (
+            `<span class="license-status"><span class="book-card-status status-ERROR">License error</span>` +
+            `<button type="button" class="license-help" data-license-help="${esc(book.asin)}" title="Why can't this be downloaded?" aria-label="Why can't this be downloaded?"><i class="fas fa-question-circle"></i></button></span>`
+        );
+    }
+    return `<span class="book-card-status status-${esc(book.status)}">${esc(book.status)}</span>`;
+}
+
 // File-count badge (v0.24.0): a book split into per-chapter files shows how many,
 // in every view. `file_count` comes from the library API and is 0 for a normal
 // single-file book (so those render nothing); ANY positive count means split,
@@ -162,7 +180,7 @@ function renderGridView(books, esc) {
         <div class="book-card-info">
             <p class="book-card-title">${esc(book.title)}</p>
             <p class="book-card-author">${esc(book.author)}</p>
-            <span class="book-card-status status-${esc(book.status)}">${esc(book.status)}</span>
+            ${buildStatusPillHTML(book, esc)}
             ${buildDuplicateBadgeHTML(book)}
             ${buildFileCountBadgeHTML(book)}
             <div class="book-card-actions">${buildActionButtonHTML(book, esc)}</div>
@@ -193,7 +211,7 @@ function renderListView(books, esc) {
             <p class="book-card-author">${esc(book.author)}</p>
             ${metaParts.length ? `<p class="list-card-meta">${metaParts.join(" &middot; ")}</p>` : ""}
         </div>
-        <span class="book-card-status status-${esc(book.status)}">${esc(book.status)}</span>
+        ${buildStatusPillHTML(book, esc)}
         ${buildDuplicateBadgeHTML(book)}
         ${buildFileCountBadgeHTML(book)}
         <div class="book-card-actions">${buildActionButtonHTML(book, esc)}</div>`;
@@ -232,7 +250,7 @@ function renderTableView(books, esc) {
             <td class="table-title">${esc(book.title)}</td>
             <td>${esc(book.author)}</td>
             <td>${esc(book.series || "")}</td>
-            <td><span class="book-card-status status-${esc(book.status)}">${esc(book.status)}</span>${buildDuplicateBadgeHTML(book)}${buildFileCountBadgeHTML(book)}</td>
+            <td>${buildStatusPillHTML(book, esc)}${buildDuplicateBadgeHTML(book)}${buildFileCountBadgeHTML(book)}</td>
             <td class="col-actions"><div class="book-card-actions">${buildActionButtonHTML(book, esc)}</div></td>`;
         tbody.appendChild(row);
     });

@@ -72,7 +72,7 @@ def get_all_books():
         # `book_files` reader carries.
         cur.execute(
             "SELECT a.author, a.title, a.custom_title, a.custom_author, a.status, a.asin, a.series, a.narrator, "
-            "a.runtime_min, a.release_date, a.date_added, a.source, a.is_duplicate, "
+            "a.runtime_min, a.release_date, a.date_added, a.source, a.is_duplicate, a.error_code, "
             "(SELECT COUNT(*) FROM book_files bf WHERE bf.asin = a.asin) AS file_count "
             "FROM audiobooks a ORDER BY a.author, a.title"
         )

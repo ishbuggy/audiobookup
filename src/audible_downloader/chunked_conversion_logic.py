@@ -121,8 +121,157 @@ def _summarize_subprocess_error(exc, fallback):
     for line in candidates:
         lowered = line.lower()
         if lowered.startswith("error") or "not found" in lowered or "not available" in lowered:
+            return _redact_audible_ids(line)
+    return _redact_audible_ids(" | ".join(candidates[-3:]))
+
+
+# audible-cli names the Audible customer id in some errors ("License not granted
+# to customer [A1B2...] for asin [...]"). app.log is user-downloadable and gets
+# pasted into bug reports, and these reasons also reach the UI, so mask the id
+# before any stream-derived text is logged or surfaced.
+_CUSTOMER_ID_RE = re.compile(r"customer \[[^\]]*\]", re.IGNORECASE)
+
+
+def _redact_audible_ids(text):
+    """Replace every 'customer [<id>]' with 'customer [redacted]'. None/'' pass through."""
+    if not text:
+        return text
+    return _CUSTOMER_ID_RE.sub("customer [redacted]", text)
+
+
+# ffmpeg flags whose value is a decryption secret: the account-wide activation
+# bytes (AAX) and the per-title voucher key and IV (AAXC). Never let one reach
+# app.log or a failure reason.
+_DECRYPT_SECRET_FLAGS = ("-activation_bytes", "-audible_key", "-audible_iv")
+
+
+def _redact_decrypt_args(cmd_list):
+    """Return a copy of cmd_list with the value after each decrypt-secret flag replaced by '<redacted>'."""
+    redacted = list(cmd_list)
+    for i in range(len(redacted) - 1):
+        if redacted[i] in _DECRYPT_SECRET_FLAGS:
+            redacted[i + 1] = "<redacted>"
+    return redacted
+
+
+def _describe_error(exc):
+    """
+    str(exc), except that a CalledProcessError's command has its decrypt secrets
+    masked first: str(CalledProcessError) prints the whole argument list, so a
+    failed ffmpeg decrypt would otherwise log its -activation_bytes or
+    -audible_key/-audible_iv values.
+    """
+    if isinstance(exc, subprocess.CalledProcessError) and isinstance(exc.cmd, (list, tuple)):
+        return str(subprocess.CalledProcessError(exc.returncode, _redact_decrypt_args(exc.cmd)))
+    return str(exc)
+
+
+def _audible_output_lines(stdout_text, stderr_text):
+    """
+    Split audible-cli's output (stdout first, then stderr) into stripped lines,
+    dropping blank lines and tqdm progress fragments. tqdm redraws its bar with
+    carriage returns and labels it with the target filename, which starts with the
+    title slug, so a title starting with "Error" would otherwise turn every redraw
+    into an error line (and the WARNING dumps into a wall of progress bars).
+    """
+    lines = []
+    for stream in (stdout_text, stderr_text):
+        if not stream:
+            continue
+        for line in stream.replace("\r", "\n").splitlines():
+            line = line.strip()
+            if not line or "%|" in line:
+                continue
+            lines.append(line)
+    return lines
+
+
+def _audible_output_for_log(stdout_text, stderr_text):
+    """audible-cli's output as one redacted block for the WARNING dumps, minus progress bars."""
+    return _redact_audible_ids("\n".join(_audible_output_lines(stdout_text, stderr_text)))
+
+
+def _audible_error_lines(stdout_text, stderr_text):
+    """
+    Return EVERY explicit 'error...' line audible-cli printed (stdout first, then
+    stderr), each redacted, as a list (empty when there are none). audible-cli can
+    print such lines and still produce the files (a missing cover size, a PDF
+    hiccup), so the success path logs them all rather than only the first.
+    """
+    lines = []
+    for line in _audible_output_lines(stdout_text, stderr_text):
+        if line.lower().startswith("error"):
+            lines.append(_redact_audible_ids(line))
+    return lines
+
+
+def _audible_error_line(stdout_text, stderr_text):
+    """
+    Return the explicit 'error...' line audible-cli printed that best explains a
+    failure, redacted, or None: the first license-denial line if there is one,
+    otherwise the first error line (stdout first, then stderr). Needed because
+    audible-cli `download` catches per-item failures (license denied, no download
+    URL, missing cover size), prints them as "error: ..." and still exits 0, so
+    the non-zero-exit summary never sees them. A license line is preferred because
+    audible-cli queues the cover job first, so a "No COVER with size ..." line can
+    precede the denial that actually cost the audio. Only explicit error lines
+    count: an exit-0 run's trailing lines are its success summary, which would be
+    noise as a failure reason. Built on _audible_error_lines so the two can never
+    disagree on what counts.
+    """
+    lines = _audible_error_lines(stdout_text, stderr_text)
+    for line in lines:
+        if _is_license_denial(line):
             return line
-    return " | ".join(candidates[-3:])
+    return lines[0] if lines else None
+
+
+# Machine-readable failure class stored in audiobooks.error_code (NULL for a
+# generic failure). The status stays ERROR either way; the code only lets the UI
+# explain a failure the user can fix themselves.
+LICENSE_DENIED = "LICENSE_DENIED"
+
+# Introduces audible-cli's own error line inside a failure message. Shared by the
+# message builder in prepare_book_assets and by classify_failure, which reads only
+# the text after it: the rest of a message carries exception text, file paths and
+# the book's own title, any of which can contain "license" and "denied".
+AUDIBLE_CLI_REPORTED_MARKER = "audible-cli reported: "
+
+# Appended after the error line when it is a license denial. classify_failure cuts
+# it off so only audible-cli's own wording is classified.
+_LICENSE_DENIED_HINT = (
+    " Audible did not grant a download license for this title; this usually means it is a rental or"
+    " subscription title rather than one purchased on this account."
+)
+
+# Audible's wording, e.g. "License not granted to customer [...] for asin [...]".
+# The word boundaries keep "License_Renewed" (a title slug) from matching, and the
+# [^.]*? keeps both words inside one sentence.
+_LICENSE_DENIAL_RE = re.compile(r"\blicen[cs]e\b[^.]*?\b(not granted|denied)\b", re.IGNORECASE)
+
+
+def _is_license_denial(text):
+    """True when text reads as Audible refusing a download license. False for None/''."""
+    if not text:
+        return False
+    return _LICENSE_DENIAL_RE.search(text) is not None
+
+
+def classify_failure(message):
+    """
+    Map a book's final failure message to an error_code, or None for a generic
+    failure. Only audible-cli's own error line is classified: the text after
+    AUDIBLE_CLI_REPORTED_MARKER, up to the end of that line and before the
+    appended hint. A message without the marker is generic.
+    """
+    if not message or AUDIBLE_CLI_REPORTED_MARKER not in message:
+        return None
+    reported = message.split(AUDIBLE_CLI_REPORTED_MARKER, 1)[1]
+    reported = reported.splitlines()[0] if reported else ""
+    reported = reported.split(_LICENSE_DENIED_HINT, 1)[0]
+    if _is_license_denial(reported):
+        return LICENSE_DENIED
+    return None
 
 
 def _run_registered(cmd, job_id, *, check=False, text=True, encoding=None, errors=None, env=None):
@@ -247,16 +396,20 @@ def _fetch_annotations(asin, job_id, temp_dir, env):
         return annotations_file, False
 
 
-def _yield_progress(asin, status_text, progress, job_id=None):
+def _yield_progress(asin, status_text, progress, job_id=None, error_code=None):
     """
     A helper function to format and announce progress updates via the global announcer.
     This replaces the `yield` statements from the old generator.
+    error_code (e.g. LICENSE_DENIED) rides on a failure update so the job panel can
+    explain it; it is left out of the payload entirely when None.
     """
     payload = {
         "asin": asin,
         "status_text": status_text,
         "progress": progress,
     }
+    if error_code is not None:
+        payload["error_code"] = error_code
 
     # --- INFER FINAL STATUS ---
     # This ensures the frontend knows to mark the item green/red and log it.
@@ -343,6 +496,8 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
 
     # Strategy Definition: (Flag, Name)
     download_strategies = [("--aaxc", "AAXC (Fast)"), ("--aax-fallback", "AAX (Reliable)")]
+    # The first strategy failure that reads as a license denial, if any.
+    license_denied_reason = None
 
     for attempt_idx, (dl_flag, strategy_name) in enumerate(download_strategies):
         log.info(f"PREPARE ({asin}): Attempting download using strategy: {strategy_name}")
@@ -424,11 +579,29 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
                 if returncode == -15:
                     log.info(f"PREPARE ({asin}): Download cancelled.")
                     return None, None
+                # The strategy-failed warning below carries only a one-line
+                # summary; dump the full (redacted) output at WARNING so the
+                # console and app.log hold what audible-cli actually said, and
+                # nobody has to rerun it by hand to find out.
+                log.warning(
+                    f"PREPARE ({asin}): audible-cli exited {returncode}; output:\n"
+                    f"{_audible_output_for_log(stdout_text, ''.join(stderr_tail))}"
+                )
                 raise subprocess.CalledProcessError(
                     returncode, download_command, output=stdout_text, stderr="".join(stderr_tail)
                 )
 
             log.info(f"PREPARE ({asin}): Download finished.")
+            # audible-cli exits 0 even after printing per-item "error: ..." lines,
+            # some of which still leave the critical files in place. Surface them
+            # all once, before the missing-files check below.
+            download_errors = _audible_error_lines(stdout_text, "".join(stderr_tail))
+            if download_errors:
+                log.warning(
+                    f"PREPARE ({asin}): audible-cli reported errors during download: {' | '.join(download_errors)}"
+                )
+            if stdout_text.strip():
+                log.debug(f"PREPARE ({asin}): audible-cli summary: {_redact_audible_ids(stdout_text.strip())}")
 
             # --- 1b. Optional: Annotations (clips / notes / bookmarks) ---
             # A separate audible-cli call, so it runs only once the audio is
@@ -468,7 +641,31 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
             pdf_file = _find_file_by_ext(temp_dir, [".pdf"])
 
             if not all([raw_audio_file, cover_file, json_file]):
-                raise FileNotFoundError("Missing one or more critical files after download.")
+                # audible-cli can exit 0 after swallowing a per-item failure, so
+                # this check is often the only place it surfaces. Name the missing
+                # pieces and lift audible-cli's own "error: ..." line into the
+                # reason, since the bare message tells the user nothing. Raised as
+                # FileNotFoundError: the except below summarizes it via str(e),
+                # and a license denial still falls through to the AAX strategy.
+                missing = [
+                    label
+                    for label, path in (("audio", raw_audio_file), ("cover", cover_file), ("chapters", json_file))
+                    if not path
+                ]
+                stderr_text = "".join(stderr_tail)
+                error_line = _audible_error_line(stdout_text, stderr_text)
+                log.warning(
+                    f"PREPARE ({asin}): audible-cli output for incomplete download:\n"
+                    f"{_audible_output_for_log(stdout_text, stderr_text)}"
+                )
+                message = f"Missing one or more critical files after download ({', '.join(missing)} missing)."
+                if error_line is not None:
+                    # End the error line with its own full stop so the hint reads
+                    # as a separate sentence.
+                    message += f" {AUDIBLE_CLI_REPORTED_MARKER}{error_line.rstrip('.')}."
+                    if _is_license_denial(error_line):
+                        message += _LICENSE_DENIED_HINT
+                raise FileNotFoundError(message)
 
             # Determine Keys
             current_decryption_args = []
@@ -486,7 +683,14 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
                 match = re.search(r"([a-fA-F0-9]{8})$", raw_output)
                 activation_bytes = match.group(1) if match else raw_output.splitlines()[-1].strip()
                 if not activation_bytes or len(activation_bytes) != 8:
-                    raise ValueError(f"Could not parse valid activation bytes. Output: {raw_output}")
+                    # The output may hold the account-wide bytes in a shape the
+                    # regex missed, so it never goes into the log or the reason;
+                    # its size is enough to tell an empty reply from a garbled one.
+                    log.warning(
+                        f"PREPARE ({asin}): audible activation-bytes output could not be parsed "
+                        f"({len(raw_output.splitlines())} lines, {len(raw_output)} characters)."
+                    )
+                    raise ValueError("Could not parse valid activation bytes from audible-cli's output.")
                 current_decryption_args = ["-activation_bytes", activation_bytes]
 
             elif voucher_file:
@@ -624,7 +828,9 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
                     break  # Break inner decryption loop
 
                 except Exception as e:
-                    log.warning(f"PREPARE ({asin}): Decryption strategy {dec_name} failed: {e}")
+                    # _describe_error masks the decrypt secrets a failed ffmpeg
+                    # CalledProcessError would print with its command.
+                    log.warning(f"PREPARE ({asin}): Decryption strategy {dec_name} failed: {_describe_error(e)}")
                     # Clean up failed file
                     if os.path.exists(decrypted_master_file):
                         os.remove(decrypted_master_file)
@@ -675,8 +881,16 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
             if isinstance(e, subprocess.CalledProcessError) and e.returncode == -15:
                 log.info(f"PREPARE ({asin}): Cancelled during preparation.")
                 return None, None
-            reason = _summarize_subprocess_error(e, str(e))
+            # _describe_error, not str(e): when the streams are empty the
+            # fallback is returned as-is, and a CalledProcessError's str()
+            # embeds its whole command.
+            reason = _summarize_subprocess_error(e, _describe_error(e))
             log.warning(f"PREPARE ({asin}): Download strategy {strategy_name} failed: {reason}")
+            # Keep the first license denial: AAX still runs after an AAXC denial
+            # (the chain never short-circuits), but if it then fails with other
+            # wording, the denial is still the reason the user needs to see.
+            if license_denied_reason is None and classify_failure(reason) == LICENSE_DENIED:
+                license_denied_reason = reason
             # Cleanup for retry
             for fname in os.listdir(temp_dir):
                 fpath = os.path.join(temp_dir, fname)
@@ -688,7 +902,11 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
 
             if attempt_idx == len(download_strategies) - 1:
                 log.error(f"PREPARE ({asin}): All download strategies exhausted. Last error: {reason}")
-                return None, f"Download/preparation failed: {reason}"
+                final_reason = reason
+                if license_denied_reason is not None and classify_failure(reason) != LICENSE_DENIED:
+                    log.info(f"PREPARE ({asin}): Reporting the earlier strategy's license denial instead.")
+                    final_reason = license_denied_reason
+                return None, f"Download/preparation failed: {final_reason}"
             else:
                 log.info(f"PREPARE ({asin}): Falling back to next strategy...")
 
@@ -1381,7 +1599,7 @@ def encode_chapter_chunk(asin, job_id, temp_dir, chunk_info, context):
     try:
         # Switch to Popen to capture PID
         # FIX: Not using text=True here as ffmpeg output is usually binary/mixed, but handled decoding in exception
-        log.debug(f"ENCODE ({asin}): Command: {' '.join(split_command)}")
+        log.debug(f"ENCODE ({asin}): Command: {' '.join(_redact_decrypt_args(split_command))}")
         process = subprocess.Popen(split_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         process_registry.register(job_id, process)
 

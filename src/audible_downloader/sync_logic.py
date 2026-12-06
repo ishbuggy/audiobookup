@@ -500,7 +500,7 @@ def _reconcile_database(job_id, found_files):
             # missing from disk" banner that flagged it in the first place.
             cur.execute(
                 "UPDATE audiobooks SET status = 'DOWNLOADED', filepath = ?, error_message = '', "
-                "retry_count = 0 WHERE asin = ?",
+                "error_code = NULL, retry_count = 0 WHERE asin = ?",
                 (correct_filepath, asin_from_file),
             )
             fixed_untracked += 1

@@ -25,6 +25,7 @@ from .chapter_transforms import strip_unabridged
 from .chunked_conversion_logic import (
     _embed_cover_art,
     _yield_progress,
+    classify_failure,
     encode_book_mp3,
     encode_chapter_chunk,
     merge_book_chunks,
@@ -2955,7 +2956,7 @@ class BookProcessor:
                 previous_parts = []
             con.execute(
                 "UPDATE audiobooks SET status = 'DOWNLOADED', filepath = ?, "
-                "error_message = '', retry_count = 0, is_duplicate = ? WHERE asin = ?",
+                "error_message = '', error_code = NULL, retry_count = 0, is_duplicate = ? WHERE asin = ?",
                 (self._tracked_filepath(), int(self.is_duplicate), self.asin),
             )
             if self.split_part_paths:
@@ -3744,12 +3745,15 @@ class BookProcessor:
             self._failure_reported = True
 
         log.error(f"PROCESSOR ({self.asin}):   -> ERROR: {error_message}")
+        # NULL for a generic failure; LICENSE_DENIED lets the UI explain a
+        # failure the user can fix (the status stays ERROR either way).
+        error_code = classify_failure(error_message)
         try:
             with get_db_connection() as con:
                 con.execute(
-                    "UPDATE audiobooks SET status = 'ERROR', error_message = ?, "
+                    "UPDATE audiobooks SET status = 'ERROR', error_message = ?, error_code = ?, "
                     "retry_count = COALESCE(retry_count, 0) + 1 WHERE asin = ?",
-                    (error_message, self.asin),
+                    (error_message, error_code, self.asin),
                 )
         except Exception:
             # A raised write ("database is locked" being the realistic one) must
@@ -3764,7 +3768,7 @@ class BookProcessor:
             with self._failure_report_lock:
                 self._failure_reported = False
             raise
-        _yield_progress(self.asin, "Failed!", 100, self.job_id)
+        _yield_progress(self.asin, "Failed!", 100, self.job_id, error_code=error_code)
 
 
 def run_book_processing_logic(asin, job_id, download_complete_event=None, stop_event=None):

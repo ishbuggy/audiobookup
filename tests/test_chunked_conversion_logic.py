@@ -2,6 +2,7 @@
 
 import io
 import json
+import logging
 import os
 import subprocess
 import threading
@@ -11,11 +12,22 @@ import pytest
 
 from audible_downloader import chunked_conversion_logic as ccl
 from audible_downloader.chunked_conversion_logic import (
+    AUDIBLE_CLI_REPORTED_MARKER,
+    LICENSE_DENIED,
+    _audible_error_line,
+    _audible_error_lines,
+    _audible_output_for_log,
+    _describe_error,
     _embed_cover_art,
+    _is_license_denial,
     _read_brand_span,
+    _redact_audible_ids,
+    _redact_decrypt_args,
     _should_auto_chunk,
     _summarize_subprocess_error,
+    _yield_progress,
     build_mp3_flags,
+    classify_failure,
     remux_book_lossless,
 )
 
@@ -57,6 +69,223 @@ class TestSummarizeSubprocessError:
     def test_falls_back_when_streams_blank(self):
         exc = subprocess.CalledProcessError(1, ["x"], output="   \n", stderr="   \n\n")
         assert _summarize_subprocess_error(exc, "fallback") == "fallback"
+
+    def test_redacts_customer_id_in_error_line(self):
+        exc = subprocess.CalledProcessError(
+            1,
+            ["audible", "download"],
+            output="error: License not granted to customer [A1B2C3D4E5F6G7] for asin [B0GYSSSJ5C]\n",
+        )
+        reason = _summarize_subprocess_error(exc, "fallback")
+        assert reason == "error: License not granted to customer [redacted] for asin [B0GYSSSJ5C]"
+        assert "A1B2C3D4E5F6G7" not in reason
+
+
+class TestRedactAudibleIds:
+    """The Audible customer id must never reach app.log (user-downloadable,
+    pasted into bug reports) or the UI."""
+
+    def test_redacts_customer_id(self):
+        text = "error: License not granted to customer [A1B2C3D4E5F6G7] for asin [B0GYSSSJ5C]"
+        assert _redact_audible_ids(text) == "error: License not granted to customer [redacted] for asin [B0GYSSSJ5C]"
+
+    def test_redacts_case_insensitively_and_every_occurrence(self):
+        text = "Customer [AAA] and customer [BBB]"
+        assert _redact_audible_ids(text) == "customer [redacted] and customer [redacted]"
+
+    def test_text_without_id_unchanged(self):
+        text = "error: Asin B007MFQ15O not found in library."
+        assert _redact_audible_ids(text) == text
+
+    def test_none_and_empty_pass_through(self):
+        assert _redact_audible_ids(None) is None
+        assert _redact_audible_ids("") == ""
+
+
+# The exit-0 output of a real audible-cli 0.3.3 `download` whose license was
+# denied: the per-item error is logged and swallowed between success lines.
+_LICENSE_DENIED_OUTPUT = (
+    "File /tmp/t/Auserzahlt_(500).jpg downloaded in 0:00:00.109122.\n"
+    "Chapter file saved in style 'TREE' to /tmp/t/Auserzahlt-chapters.json.\n"
+    "error: License not granted to customer [A1B2C3D4E5F6G7] for asin [B0GYSSSJ5C]\n"
+    "The download ended with the following result:\n"
+    "New chapter files: 1\n"
+    "New cover files: 1\n"
+)
+
+
+class TestAudibleErrorLine:
+    """audible-cli `download` exits 0 after swallowing per-item failures, so the
+    explicit "error: ..." line is the only trace of why the audio is missing."""
+
+    def test_picks_license_line_from_stdout_among_summary_lines(self):
+        line = _audible_error_line(_LICENSE_DENIED_OUTPUT, "")
+        assert line == "error: License not granted to customer [redacted] for asin [B0GYSSSJ5C]"
+
+    def test_finds_error_line_only_on_stderr(self):
+        stdout = "The download ended with the following result:\nNew cover files: 1\n"
+        stderr = "some noise\nerror: No COVER with size 1215 found for B0X\n"
+        assert _audible_error_line(stdout, stderr) == "error: No COVER with size 1215 found for B0X"
+
+    def test_returns_none_for_pure_success_output(self):
+        stdout = "File /tmp/t/book.aaxc downloaded.\nThe download ended with the following result:\nNew aaxc files: 1\n"
+        assert _audible_error_line(stdout, "") is None
+        assert _audible_error_line("", "") is None
+        assert _audible_error_line(None, None) is None
+
+    def test_handles_carriage_return_tqdm_fragments(self):
+        stderr = "book.aaxc:  10%|#  | 1M/10M\rbook.aaxc:  50%|#####| 5M/10M\rerror: Item not downloadable\r"
+        assert _audible_error_line("", stderr) == "error: Item not downloadable"
+
+    def test_license_line_wins_over_an_earlier_cover_error(self):
+        # audible-cli queues the cover job first, so its error can precede the
+        # license denial that actually cost the audio.
+        stdout = (
+            "error: No COVER with size 1215 found for Some Title\n"
+            "error: License not granted to customer [A1] for asin [B0X]\n"
+        )
+        assert _audible_error_line(stdout, "") == "error: License not granted to customer [redacted] for asin [B0X]"
+
+    def test_first_line_when_none_is_a_license_denial(self):
+        stdout = "error: No COVER with size 1215 found for B0X\nerror: Can not get download url for asin B0X\n"
+        assert _audible_error_line(stdout, "") == "error: No COVER with size 1215 found for B0X"
+
+    def test_progress_bar_of_a_title_starting_with_error_is_not_an_error_line(self):
+        # tqdm labels the bar with the target filename, which starts with the title slug.
+        stderr = "Error_Code-AAX_44_128.aaxc:  10%|#  | 1M/10M\rError_Code-AAX_44_128.aaxc: 100%|#####| 10M/10M\r"
+        assert _audible_error_line("", stderr) is None
+
+
+class TestAudibleErrorLines:
+    """Every explicit error line, in order, redacted: the success path logs them
+    all, and _audible_error_line is just the first of them."""
+
+    def test_collects_every_error_line_stdout_then_stderr(self):
+        stdout = "ok line\nerror: No COVER with size 1215 found for B0X\nError: PDF not available\n"
+        stderr = "noise\rerror: License not granted to customer [A1B2] for asin [B0X]\r"
+        assert _audible_error_lines(stdout, stderr) == [
+            "error: No COVER with size 1215 found for B0X",
+            "Error: PDF not available",
+            "error: License not granted to customer [redacted] for asin [B0X]",
+        ]
+
+    def test_empty_list_when_no_error_lines(self):
+        assert _audible_error_lines("New aaxc files: 1\n", "") == []
+        assert _audible_error_lines(None, None) == []
+
+    def test_first_line_matches_audible_error_line(self):
+        assert _audible_error_lines(_LICENSE_DENIED_OUTPUT, "")[0] == _audible_error_line(_LICENSE_DENIED_OUTPUT, "")
+
+    def test_skips_tqdm_progress_fragments(self):
+        stderr = (
+            "Error_Code-AAX_44_128.aaxc:  10%|#  | 1M/10M\r"
+            "Error_Code-AAX_44_128.aaxc:  50%|#####| 5M/10M\r\n"
+            "error: No COVER with size 1215 found for Error Code\n"
+        )
+        assert _audible_error_lines("", stderr) == ["error: No COVER with size 1215 found for Error Code"]
+
+
+class TestAudibleOutputForLog:
+    """The WARNING dumps of audible-cli output: redacted, one line per output
+    line, and free of tqdm progress fragments."""
+
+    def test_drops_progress_fragments_and_blank_lines(self):
+        stdout = "error: License not granted to customer [A1B2] for asin [B0X]\n"
+        stderr = "book.aaxc:  10%|#  | 1M/10M\rbook.aaxc: 100%|#####| 10M/10M\r\nAborted!\n"
+        assert _audible_output_for_log(stdout, stderr) == (
+            "error: License not granted to customer [redacted] for asin [B0X]\nAborted!"
+        )
+
+    def test_streams_without_trailing_newline_stay_on_separate_lines(self):
+        assert _audible_output_for_log("stdout line", "stderr line") == "stdout line\nstderr line"
+
+    def test_empty_output(self):
+        assert _audible_output_for_log("", None) == ""
+
+
+class TestLicenseClassifier:
+    """A license denial is the one failure class the UI explains specially, so
+    the classifier recognises it from the final failure message and nothing else."""
+
+    def test_is_license_denial_matches_not_granted_and_denied(self):
+        assert _is_license_denial("error: License not granted to customer [redacted] for asin [B0X]")
+        assert _is_license_denial("LICENSE DENIED for this title")
+
+    def test_is_license_denial_needs_both_parts(self):
+        assert not _is_license_denial("error: license file unreadable")
+        assert not _is_license_denial("Access denied writing /data")
+        assert not _is_license_denial(None)
+        assert not _is_license_denial("")
+
+    def test_is_license_denial_ignores_title_slugs(self):
+        # "License_Renewed" is a filename slug, not the word "license".
+        assert not _is_license_denial("[Errno 13] Permission denied: /tmp/License_Renewed-AAX_44_128.aaxc")
+
+    def test_classify_failure_on_the_final_message(self):
+        message = (
+            "Download/preparation failed: Missing one or more critical files after download (audio missing). "
+            "audible-cli reported: error: License not granted to customer [redacted] for asin [B0GYSSSJ5C]. "
+            "Audible did not grant a download license for this title; this usually means it is a rental or "
+            "subscription title rather than one purchased on this account."
+        )
+        assert classify_failure(message) == LICENSE_DENIED == "LICENSE_DENIED"
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            # Temp-dir cleanup on a book titled "License Renewed".
+            "A critical error occurred: [Errno 13] Permission denied: "
+            "/config/temp_processing/B0X_ab/License_Renewed-AAX_44_128.aaxc",
+            "Failed during metadata/chapter processing: [Errno 13] Permission denied: "
+            "/data/John Gardner/License Renewed",
+            # A CDN 403 on a non-zero-exit run.
+            "Download/preparation failed: error: Error downloading "
+            "/config/temp_processing/B0X_a/License_Renewed-AAX_44_128.aaxc. "
+            "Message: <Error><Code>AccessDenied</Code></Error>",
+        ],
+    )
+    def test_license_words_outside_audible_clis_error_line_are_generic(self, message):
+        assert classify_failure(message) is None
+
+    def test_message_without_the_marker_is_generic(self):
+        # Even audible's own wording does not count unless it is the reported error line.
+        message = "Download/preparation failed: error: License not granted to customer [redacted]"
+        assert classify_failure(message) is None
+
+    def test_only_the_reported_line_is_read(self):
+        # A license-looking path after the reported line (on a later line) is ignored.
+        message = (
+            f"Missing one or more critical files after download (audio missing). "
+            f"{AUDIBLE_CLI_REPORTED_MARKER}error: Can not get download url for asin B0X.\n"
+            f"License Renewed: permission denied"
+        )
+        assert classify_failure(message) is None
+
+    def test_classify_failure_generic_is_none(self):
+        assert classify_failure("Merge failed.") is None
+        assert classify_failure("Processing timed out.") is None
+        assert classify_failure(None) is None
+        assert classify_failure("") is None
+
+
+class TestYieldProgressErrorCode:
+    """error_code rides on the job_update payload only when a caller passes it."""
+
+    def _payload(self, *args, **kwargs):
+        with mock.patch.object(ccl.announcer, "announce") as announce:
+            _yield_progress(*args, **kwargs)
+        message = announce.call_args.args[0]
+        assert message.startswith("event: job_update\ndata: ")
+        return json.loads(message.split("data: ", 1)[1])
+
+    def test_error_code_included_when_given(self):
+        payload = self._payload("B0X", "Failed!", 100, 1, error_code=LICENSE_DENIED)
+        assert payload["error_code"] == "LICENSE_DENIED"
+        assert payload["final_status"] == "error"
+
+    def test_error_code_absent_by_default(self):
+        assert "error_code" not in self._payload("B0X", "Failed!", 100, 1)
+        assert "error_code" not in self._payload("B0X", "Downloading... 10%", 7, 1)
 
 
 class TestEmbedCoverArt:
@@ -197,6 +426,332 @@ class TestCancelDuringPrepProbe:
         assert popen.call_count == 2
         # Only the metadata fetch and the (cancelled) duration probe ran.
         assert run_registered.call_count == 2
+
+
+class TestExitZeroMissingFiles:
+    """audible-cli exits 0 after swallowing a per-item failure (license denied,
+    no download URL, ...). The missing-files check must name what is missing and
+    surface audible-cli's own error line, redacted, while both download
+    strategies still run (the AAXC -> AAX fallback chain is intact)."""
+
+    def _run(self, tmp_path, stdout_text, file_names=("cover.jpg", "chapters.json"), returncode=0, stderr_lines=()):
+        def _download_proc():
+            proc = mock.MagicMock()
+            proc.stderr.readline.side_effect = [*stderr_lines, ""]
+            proc.stdout.read.return_value = stdout_text
+            proc.wait.return_value = returncode
+            return proc
+
+        def _metadata():
+            return subprocess.CompletedProcess(["audible", "api"], 0, '{"item": {"runtime_length_min": 60}}', "")
+
+        temp_dir = str(tmp_path)
+        # By default cover and chapters arrive, the audio does not (on every strategy).
+        entries = [_FakeDirEntry(f"{temp_dir}/{name}") for name in file_names]
+
+        with (
+            mock.patch.object(ccl, "load_settings", return_value={}),
+            mock.patch.object(ccl.subprocess, "Popen", side_effect=[_download_proc(), _download_proc()]) as popen,
+            mock.patch.object(ccl, "_run_registered", side_effect=[_metadata(), _metadata()]),
+            mock.patch.object(ccl.process_registry, "register"),
+            mock.patch.object(ccl.process_registry, "unregister"),
+            mock.patch.object(ccl.os, "scandir", side_effect=lambda _d: iter(entries)),
+            mock.patch.object(ccl, "_yield_progress"),
+        ):
+            # temp_dir is a real, empty tmp_path, so the cleanup-for-retry loop
+            # lists and removes nothing outside the test's own directory.
+            result = ccl.prepare_book_assets("B0GYSSSJ5C", 1, temp_dir)
+        return result, popen
+
+    def test_license_denial_surfaces_redacted_reason(self, tmp_path):
+        result, popen = self._run(tmp_path, _LICENSE_DENIED_OUTPUT)
+        assert result[0] is None
+        reason = result[1]
+        assert reason.startswith("Download/preparation failed:")
+        assert "audio missing" in reason
+        assert "License not granted to customer [redacted]" in reason
+        # The error line ends with its own full stop, and the hint follows as a
+        # separate sentence.
+        assert reason.endswith(
+            "audible-cli reported: error: License not granted to customer [redacted] for asin [B0GYSSSJ5C]."
+            " Audible did not grant a download license for this title; this usually means it is a rental or"
+            " subscription title rather than one purchased on this account."
+        )
+        assert "A1B2C3D4E5F6G7" not in reason
+        # The full built message classifies as a license denial.
+        assert classify_failure(reason) == LICENSE_DENIED
+        # Both strategies ran: a license denial still falls through to AAX.
+        assert popen.call_count == 2
+
+    def test_non_license_error_line_gets_a_full_stop_and_no_hint(self, tmp_path):
+        stdout = "error: Can not get download url for asin B0GYSSSJ5C with message 'location'\n"
+        result, _popen = self._run(tmp_path, stdout)
+        assert result[1].endswith(
+            "audible-cli reported: error: Can not get download url for asin B0GYSSSJ5C with message 'location'."
+        )
+        assert classify_failure(result[1]) is None
+
+    def test_license_denial_survives_a_differently_worded_aax_failure(self, tmp_path, caplog):
+        # AAXC exits 0 having printed the license denial; the AAX fallback then
+        # fails non-zero with generic wording. The denial is still the reason.
+        aaxc_proc = mock.MagicMock()
+        aaxc_proc.stderr.readline.side_effect = [""]
+        aaxc_proc.stdout.read.return_value = _LICENSE_DENIED_OUTPUT
+        aaxc_proc.wait.return_value = 0
+        aax_proc = mock.MagicMock()
+        aax_proc.stderr.readline.side_effect = ["Aborted!\n", ""]
+        aax_proc.stdout.read.return_value = (
+            "error: Can not get download url for asin B0GYSSSJ5C with message 'location'\n"
+        )
+        aax_proc.wait.return_value = 1
+
+        temp_dir = str(tmp_path)
+        entries = [_FakeDirEntry(f"{temp_dir}/cover.jpg"), _FakeDirEntry(f"{temp_dir}/chapters.json")]
+        metadata = subprocess.CompletedProcess(["audible", "api"], 0, '{"item": {"runtime_length_min": 60}}', "")
+        with (
+            caplog.at_level(logging.DEBUG),
+            mock.patch.object(ccl, "load_settings", return_value={}),
+            mock.patch.object(ccl.subprocess, "Popen", side_effect=[aaxc_proc, aax_proc]) as popen,
+            mock.patch.object(ccl, "_run_registered", side_effect=[metadata]),
+            mock.patch.object(ccl.process_registry, "register"),
+            mock.patch.object(ccl.process_registry, "unregister"),
+            mock.patch.object(ccl.os, "scandir", side_effect=lambda _d: iter(entries)),
+            mock.patch.object(ccl, "_yield_progress"),
+        ):
+            result = ccl.prepare_book_assets("B0GYSSSJ5C", 1, temp_dir)
+
+        assert result[0] is None
+        assert classify_failure(result[1]) == LICENSE_DENIED
+        assert "License not granted to customer [redacted]" in result[1]
+        assert popen.call_count == 2  # AAX was still attempted
+        # The last strategy's own reason is still logged at WARNING.
+        aax_failed = [r for r in caplog.records if "Download strategy AAX (Reliable) failed:" in r.getMessage()]
+        assert aax_failed and aax_failed[0].levelno == logging.WARNING
+        assert "Can not get download url" in aax_failed[0].getMessage()
+
+    def test_no_error_line_gives_plain_missing_files_reason(self, tmp_path):
+        stdout = "The download ended with the following result:\nNew chapter files: 1\nNew cover files: 1\n"
+        result, popen = self._run(tmp_path, stdout)
+        assert result == (
+            None,
+            "Download/preparation failed: Missing one or more critical files after download (audio missing).",
+        )
+        assert "audible-cli reported" not in result[1]
+        assert popen.call_count == 2
+
+    def test_incomplete_download_dumps_output_at_warning(self, tmp_path, caplog):
+        # The dump is a failure record, so it is logged at WARNING and reaches
+        # the console as well as app.log (PLAN.md D13).
+        with caplog.at_level(logging.DEBUG):
+            self._run(tmp_path, _LICENSE_DENIED_OUTPUT)
+        dumps = [r for r in caplog.records if "audible-cli output for incomplete download:" in r.getMessage()]
+        assert dumps and all(r.levelno == logging.WARNING for r in dumps)
+        assert "customer [redacted]" in dumps[0].getMessage()
+        assert "A1B2C3D4E5F6G7" not in caplog.text
+        # The "reported errors during download" line fires before the
+        # missing-files check as well.
+        reported = [r for r in caplog.records if "audible-cli reported errors during download:" in r.getMessage()]
+        assert reported and reported[0].levelno == logging.WARNING
+
+    def test_error_lines_logged_when_files_are_present(self, tmp_path, caplog):
+        # Every file is there, but audible-cli still printed error lines, which
+        # are logged together at WARNING.
+        # No voucher, so the strategy stops right after with "No valid
+        # decryption method", well past the point under test.
+        stdout = (
+            "error: No COVER with size 1215 found for B0X\n"
+            "File /tmp/t/book.aaxc downloaded.\n"
+            "The download ended with the following result:\nNew aaxc files: 1\n"
+        )
+        stderr_lines = ["error: PDF for customer [A1B2C3D4E5F6G7] not available\n"]
+        with caplog.at_level(logging.DEBUG):
+            result, _popen = self._run(
+                tmp_path, stdout, file_names=("book.aaxc", "cover.jpg", "chapters.json"), stderr_lines=stderr_lines
+            )
+        assert result[0] is None
+        assert "Missing one or more critical files" not in result[1]
+        reported = [r for r in caplog.records if "audible-cli reported errors during download:" in r.getMessage()]
+        assert len(reported) == 2  # once per download strategy, each logged once
+        assert reported[0].levelno == logging.WARNING
+        assert (
+            reported[0]
+            .getMessage()
+            .endswith("error: No COVER with size 1215 found for B0X | error: PDF for customer [redacted] not available")
+        )
+        # The success summary goes to app.log (DEBUG), redacted.
+        summaries = [r for r in caplog.records if "audible-cli summary:" in r.getMessage()]
+        assert summaries and summaries[0].levelno == logging.DEBUG
+        assert "New aaxc files: 1" in summaries[0].getMessage()
+        assert "A1B2C3D4E5F6G7" not in caplog.text
+
+    def test_non_zero_exit_dumps_output_at_warning(self, tmp_path, caplog):
+        # Both strategies exit 1; each dumps its full output, redacted and
+        # without tqdm progress fragments.
+        stdout = "error: License not granted to customer [A1B2C3D4E5F6G7] for asin [B0GYSSSJ5C]\n"
+        stderr_lines = ["book.aaxc:  10%|#  | 1M/10M\rbook.aaxc:  20%|##  | 2M/10M\r", "Aborted!\n"]
+        with caplog.at_level(logging.DEBUG):
+            result, popen = self._run(tmp_path, stdout, returncode=1, stderr_lines=stderr_lines)
+        assert result[0] is None
+        assert popen.call_count == 2
+        dumps = [r for r in caplog.records if "audible-cli exited 1; output:" in r.getMessage()]
+        assert len(dumps) == 2
+        assert all(r.levelno == logging.WARNING for r in dumps)
+        assert "customer [redacted]" in dumps[0].getMessage()
+        assert "Aborted!" in dumps[0].getMessage()
+        assert "%|" not in dumps[0].getMessage()
+        assert "A1B2C3D4E5F6G7" not in caplog.text
+
+    def test_incomplete_download_dump_skips_progress_fragments(self, tmp_path, caplog):
+        stderr_lines = ["Error_Code-AAX_44_128.aaxc:  10%|#  | 1M/10M\rError_Code-AAX_44_128.aaxc: 100%|####|\r"]
+        with caplog.at_level(logging.DEBUG):
+            result, _popen = self._run(tmp_path, _LICENSE_DENIED_OUTPUT, stderr_lines=stderr_lines)
+        dumps = [r for r in caplog.records if "audible-cli output for incomplete download:" in r.getMessage()]
+        assert dumps
+        assert "%|" not in dumps[0].getMessage()
+        assert "New cover files: 1" in dumps[0].getMessage()
+        # A progress bar labelled "Error_Code..." is not an error line either.
+        reported = [r for r in caplog.records if "audible-cli reported errors during download:" in r.getMessage()]
+        assert "Error_Code" not in reported[0].getMessage()
+        assert classify_failure(result[1]) == LICENSE_DENIED
+
+
+class TestDecryptSecretsNeverLogged:
+    """The activation bytes (account-wide) and a voucher's key and IV must never
+    reach app.log, the console, or a failure reason the UI shows (PLAN.md D13).
+    str(CalledProcessError) prints the whole ffmpeg command, so a failed decrypt
+    must mask them before logging."""
+
+    ACTIVATION_BYTES = "1a2b3c4d"
+    KEY = "0123456789abcdeffedcba9876543210"
+    IV = "fedcba98765432100123456789abcdef"
+
+    def test_redact_decrypt_args_masks_each_secret_value_and_copies(self):
+        cmd = ["ffmpeg", "-audible_key", self.KEY, "-audible_iv", self.IV, "-activation_bytes", self.ACTIVATION_BYTES]
+        redacted = _redact_decrypt_args(cmd)
+        assert redacted == [
+            "ffmpeg",
+            "-audible_key",
+            "<redacted>",
+            "-audible_iv",
+            "<redacted>",
+            "-activation_bytes",
+            "<redacted>",
+        ]
+        assert cmd[2] == self.KEY  # the original list is untouched
+        assert _redact_decrypt_args(["ffmpeg", "-i", "in.aax"]) == ["ffmpeg", "-i", "in.aax"]
+        assert _redact_decrypt_args(["ffmpeg", "-activation_bytes"]) == ["ffmpeg", "-activation_bytes"]
+
+    def test_describe_error_masks_called_process_error_command(self):
+        exc = subprocess.CalledProcessError(1, ["ffmpeg", "-activation_bytes", self.ACTIVATION_BYTES, "-i", "x.aax"])
+        text = _describe_error(exc)
+        assert self.ACTIVATION_BYTES not in text
+        assert "<redacted>" in text
+        assert "returned non-zero exit status 1" in text
+        assert _describe_error(ValueError("plain")) == "plain"
+
+    def test_empty_stream_fallback_does_not_carry_the_command(self):
+        # With empty streams _summarize_subprocess_error returns the fallback
+        # verbatim, so the fallback must already be masked.
+        exc = subprocess.CalledProcessError(
+            1, ["ffmpeg", "-audible_key", self.KEY, "-audible_iv", self.IV], output="", stderr=b""
+        )
+        reason = _summarize_subprocess_error(exc, _describe_error(exc))
+        assert self.KEY not in reason
+        assert self.IV not in reason
+
+    def _run_failing_decrypts(self, tmp_path, audio_name):
+        """Both strategies download fine and every ffmpeg decrypt exits 1."""
+        temp_dir = str(tmp_path)
+
+        def _download_proc():
+            proc = mock.MagicMock()
+            proc.stderr.readline.side_effect = [""]
+            proc.stdout.read.return_value = ""
+            proc.wait.return_value = 0
+            return proc
+
+        def _decrypt_proc():
+            proc = mock.MagicMock()
+            proc.returncode = 1
+            proc.communicate.return_value = (b"", b"")
+            return proc
+
+        metadata = subprocess.CompletedProcess(["audible", "api"], 0, '{"item": {"runtime_length_min": 60}}', "")
+        activation = subprocess.CompletedProcess(["audible", "activation-bytes"], 0, f"{self.ACTIVATION_BYTES}\n", "")
+        run_results = [metadata, activation] if audio_name.endswith(".aax") else [metadata]
+        entries = [
+            _FakeDirEntry(f"{temp_dir}/{audio_name}"),
+            _FakeDirEntry(f"{temp_dir}/book.voucher"),
+            _FakeDirEntry(f"{temp_dir}/cover.jpg"),
+            _FakeDirEntry(f"{temp_dir}/chapters.json"),
+        ]
+        voucher_json = json.dumps({"content_license": {"license_response": {"key": self.KEY, "iv": self.IV}}})
+        # Per download strategy: the download, then the AAC-copy and FLAC decrypts.
+        popens = [proc() for _strategy in range(2) for proc in (_download_proc, _decrypt_proc, _decrypt_proc)]
+        with (
+            mock.patch.object(ccl, "load_settings", return_value={}),
+            mock.patch.object(ccl.subprocess, "Popen", side_effect=popens) as popen,
+            mock.patch.object(ccl, "_run_registered", side_effect=run_results * 2),
+            mock.patch.object(ccl.process_registry, "register"),
+            mock.patch.object(ccl.process_registry, "unregister"),
+            mock.patch.object(ccl.os, "scandir", side_effect=lambda _d: iter(entries)),
+            mock.patch("builtins.open", mock.mock_open(read_data=voucher_json)),
+            mock.patch.object(ccl, "_yield_progress"),
+        ):
+            result = ccl.prepare_book_assets("B0X", 1, temp_dir)
+        return result, popen
+
+    @pytest.mark.parametrize("audio_name", ["book.aaxc", "book.aax"])
+    def test_failed_decrypt_logs_no_key_iv_or_activation_bytes(self, tmp_path, caplog, audio_name):
+        with caplog.at_level(logging.DEBUG):
+            result, popen = self._run_failing_decrypts(tmp_path, audio_name)
+        assert result[0] is None
+        assert popen.call_count == 6  # both decrypt strategies on both download strategies
+        failed = [r for r in caplog.records if "Decryption strategy" in r.getMessage()]
+        assert len(failed) == 4
+        assert all("<redacted>" in r.getMessage() for r in failed)
+        for secret in (self.ACTIVATION_BYTES, self.KEY, self.IV):
+            assert secret not in caplog.text
+            assert secret not in result[1]
+
+    def test_unparseable_activation_bytes_keep_the_output_out_of_log_and_reason(self, tmp_path, caplog):
+        # The bytes are there, but a trailing line defeats the parser.
+        raw = f"Activation bytes: {self.ACTIVATION_BYTES}\nsome trailing line"
+        temp_dir = str(tmp_path)
+
+        def _download_proc():
+            proc = mock.MagicMock()
+            proc.stderr.readline.side_effect = [""]
+            proc.stdout.read.return_value = ""
+            proc.wait.return_value = 0
+            return proc
+
+        metadata = subprocess.CompletedProcess(["audible", "api"], 0, '{"item": {"runtime_length_min": 60}}', "")
+        activation = subprocess.CompletedProcess(["audible", "activation-bytes"], 0, raw, "")
+        entries = [
+            _FakeDirEntry(f"{temp_dir}/book.aax"),
+            _FakeDirEntry(f"{temp_dir}/cover.jpg"),
+            _FakeDirEntry(f"{temp_dir}/chapters.json"),
+        ]
+        with (
+            caplog.at_level(logging.DEBUG),
+            mock.patch.object(ccl, "load_settings", return_value={}),
+            mock.patch.object(ccl.subprocess, "Popen", side_effect=[_download_proc(), _download_proc()]),
+            mock.patch.object(ccl, "_run_registered", side_effect=[metadata, activation] * 2),
+            mock.patch.object(ccl.process_registry, "register"),
+            mock.patch.object(ccl.process_registry, "unregister"),
+            mock.patch.object(ccl.os, "scandir", side_effect=lambda _d: iter(entries)),
+            mock.patch.object(ccl, "_yield_progress"),
+        ):
+            result = ccl.prepare_book_assets("B0X", 1, temp_dir)
+
+        assert result == (
+            None,
+            "Download/preparation failed: Could not parse valid activation bytes from audible-cli's output.",
+        )
+        assert self.ACTIVATION_BYTES not in caplog.text
+        assert "some trailing line" not in caplog.text
+        assert "(2 lines, " in caplog.text
 
 
 class TestRunRegistered:

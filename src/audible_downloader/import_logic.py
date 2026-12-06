@@ -323,7 +323,7 @@ def adopt_file(filepath, *, allow_reconcile=True, key=None, job_id=None):
                 # status, so a healed book would keep the banner that flagged it.
                 con.execute(
                     "UPDATE audiobooks SET status = 'DOWNLOADED', filepath = ?, error_message = '', "
-                    "retry_count = 0 WHERE asin = ?",
+                    "error_code = NULL, retry_count = 0 WHERE asin = ?",
                     (filepath, embedded_asin),
                 )
                 con.commit()
@@ -385,7 +385,7 @@ def adopt_file(filepath, *, allow_reconcile=True, key=None, job_id=None):
             con.execute(
                 (
                     "UPDATE audiobooks SET status = 'DOWNLOADED', filepath = ?, source = 'imported', "
-                    "error_message = '', retry_count = 0 WHERE asin = ?"
+                    "error_message = '', error_code = NULL, retry_count = 0 WHERE asin = ?"
                 ),
                 (filepath, key),
             )

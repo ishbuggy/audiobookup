@@ -161,6 +161,16 @@ async function handleBookClick(event) {
     // must toggle the selection, not open the detail modal.
     if (event.target.closest(".select-checkbox")) return;
 
+    // The license-error (?) button sits inside the card too: it explains why the
+    // book can't be downloaded and must not also open the detail modal.
+    const licenseHelpBtn = event.target.closest("[data-license-help]");
+    if (licenseHelpBtn) {
+        const helpAsin = licenseHelpBtn.dataset.licenseHelp;
+        const helpBook = getLibraryData().find((b) => b.asin === helpAsin);
+        window.showLicenseErrorHelp([helpBook ? helpBook.title : ""]);
+        return;
+    }
+
     const asin = card.dataset.asin;
     if (!asin) return;
 

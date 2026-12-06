@@ -213,8 +213,11 @@ def _mark_as_error(asin, message):
     a download attempt that consumed a retry.
     """
     with get_db_connection() as con:
+        # error_code is cleared: a verification failure is about the file on
+        # disk, never a license denial, so a stale LICENSE_DENIED must not stay.
         con.execute(
-            "UPDATE audiobooks SET status = 'ERROR', error_message = ?, retry_count = 1 WHERE asin = ?",
+            "UPDATE audiobooks SET status = 'ERROR', error_message = ?, error_code = NULL, retry_count = 1 "
+            "WHERE asin = ?",
             (message, asin),
         )
         con.commit()

@@ -33,7 +33,7 @@ def db(tmp_path, monkeypatch):
     con.execute(
         "CREATE TABLE audiobooks ("
         "asin TEXT PRIMARY KEY, title TEXT, status TEXT NOT NULL DEFAULT 'NEW', "
-        "runtime_min INTEGER, filepath TEXT, error_message TEXT, retry_count INTEGER DEFAULT 0)"
+        "runtime_min INTEGER, filepath TEXT, error_message TEXT, error_code TEXT, retry_count INTEGER DEFAULT 0)"
     )
     con.execute(BOOK_FILES_DDL)
     con.commit()
@@ -230,6 +230,22 @@ class TestSingleFileVerification:
         row = _book(db, "B0SINGLE12")
         assert row["status"] == "ERROR"
         assert row["error_message"] == "Integrity Check Failed: File missing from disk."
+
+    def test_integrity_error_clears_a_stale_license_code(self, db, tmp_path):
+        # A verification failure is about the file on disk, never a license
+        # denial, so an older LICENSE_DENIED must not survive into this ERROR.
+        _seed_book(db, "B0SINGLE12", runtime_min=60, filepath=str(tmp_path / "gone.m4b"))
+        con = sqlite3.connect(db)
+        con.execute("UPDATE audiobooks SET error_code = 'LICENSE_DENIED' WHERE asin = 'B0SINGLE12'")
+        con.commit()
+        con.close()
+
+        with _ffprobe({}):
+            verification_logic.run_verification_logic(1)
+
+        row = _book(db, "B0SINGLE12")
+        assert row["status"] == "ERROR"
+        assert row["error_code"] is None
 
     def test_truncated_file_keeps_its_original_message(self, db, tmp_path):
         path = _make_file(tmp_path / "Book.m4b")

@@ -1492,3 +1492,51 @@ class TestFetchFullSummary:
         assert response.status_code == 400
         assert "error" in response.get_json()
         run.assert_not_called()
+
+
+class TestActiveJobErrorCode:
+    """License error UI: /api/jobs/active carries each item's error_code, so a
+    panel rebuilt after a page reload can still mark a license failure."""
+
+    @pytest.fixture
+    def active_job_db(self, tmp_path, monkeypatch):
+        from audible_downloader import db as db_module
+
+        db_path = tmp_path / "library.db"
+        con = sqlite3.connect(db_path)
+        con.execute(
+            "CREATE TABLE audiobooks (asin TEXT PRIMARY KEY, title TEXT, author TEXT, status TEXT, error_code TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE jobs (job_id INTEGER PRIMARY KEY AUTOINCREMENT, job_type TEXT NOT NULL, "
+            "status TEXT NOT NULL, start_time TEXT NOT NULL, end_time TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE job_items (item_id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL, "
+            "asin TEXT NOT NULL, status TEXT NOT NULL, log TEXT)"
+        )
+        con.executemany(
+            "INSERT INTO audiobooks (asin, title, author, status, error_code) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("B001", "Borrowed", "Author A", "ERROR", "LICENSE_DENIED"),
+                ("B002", "Owned", "Author B", "NEW", None),
+            ],
+        )
+        con.execute("INSERT INTO jobs (job_type, status, start_time) VALUES ('DOWNLOAD', 'RUNNING', '2026-12-06')")
+        con.executemany(
+            "INSERT INTO job_items (job_id, asin, status) VALUES (1, ?, ?)",
+            [("B001", "FAILED"), ("B002", "PROCESSING")],
+        )
+        con.commit()
+        con.close()
+        monkeypatch.setattr(db_module, "DB_FILE", str(db_path))
+        return db_path
+
+    def test_items_carry_error_code(self, client, completed_setup, active_job_db):
+        _login_session(client)
+        response = client.get("/api/jobs/active")
+        assert response.status_code == 200
+        items = {item["asin"]: item for item in response.get_json()["items"]}
+        assert items["B001"]["status"] == "FAILED"
+        assert items["B001"]["error_code"] == "LICENSE_DENIED"
+        assert items["B002"]["error_code"] is None

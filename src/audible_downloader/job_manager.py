@@ -400,8 +400,23 @@ def download_worker(job_id, app_context, stop_event, job_params=None):
             final_items_payload = []
             if job_id:  # Ensure we have a job_id to query
                 with get_db_connection() as con:
-                    item_rows = con.execute("SELECT asin, status FROM job_items WHERE job_id = ?", (job_id,)).fetchall()
-                    final_items_payload = [dict(row) for row in item_rows]
+                    # LEFT JOIN so an item whose book row is gone is still reported,
+                    # as before. error_code (e.g. LICENSE_DENIED) lets the panel
+                    # explain a failure; it is only meaningful on a FAILED item, so
+                    # a stale code on a cancelled or completed one is not sent.
+                    item_rows = con.execute(
+                        "SELECT i.asin, i.status, a.error_code FROM job_items i "
+                        "LEFT JOIN audiobooks a ON a.asin = i.asin WHERE i.job_id = ?",
+                        (job_id,),
+                    ).fetchall()
+                    final_items_payload = [
+                        {
+                            "asin": row["asin"],
+                            "status": row["status"],
+                            "error_code": row["error_code"] if row["status"] == "FAILED" else None,
+                        }
+                        for row in item_rows
+                    ]
 
             payload = {
                 "job_id": job_id,

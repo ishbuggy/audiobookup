@@ -36,6 +36,8 @@ DB_SCHEMA["runtime_min"]="runtime_min INTEGER"
 DB_SCHEMA["release_date"]="release_date TEXT"
 DB_SCHEMA["filepath"]="filepath TEXT"
 DB_SCHEMA["error_message"]="error_message TEXT"
+# Machine-readable failure class (e.g. LICENSE_DENIED); NULL for generic failures.
+DB_SCHEMA["error_code"]="error_code TEXT"
 DB_SCHEMA["publisher"]="publisher TEXT"
 DB_SCHEMA["language"]="language TEXT"
 DB_SCHEMA["purchase_date"]="purchase_date TEXT"
@@ -53,7 +55,7 @@ DB_SCHEMA["source"]="source TEXT DEFAULT 'audible'"
 
 # Bash associative arrays have no defined iteration order, so CREATE TABLE
 # and the rebuild migration below use this explicit column order.
-DB_COLUMN_ORDER=(asin author title status series narrator runtime_min release_date filepath error_message publisher language purchase_date summary is_summary_full date_added retry_count is_duplicate custom_title custom_author custom_cover source series_sequence)
+DB_COLUMN_ORDER=(asin author title status series narrator runtime_min release_date filepath error_message publisher language purchase_date summary is_summary_full date_added retry_count is_duplicate custom_title custom_author custom_cover source series_sequence error_code)
 
 # Build the full column-definition list plus the column/select lists used
 # by the rebuild migration. Columns with a DEFAULT get a COALESCE so rows

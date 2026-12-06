@@ -103,7 +103,7 @@ def retry_counter_db(tmp_path, monkeypatch):
     con.execute(
         "CREATE TABLE audiobooks ("
         "asin TEXT PRIMARY KEY, title TEXT, author TEXT, status TEXT NOT NULL DEFAULT 'NEW', "
-        "retry_count INTEGER DEFAULT 0, error_message TEXT, filepath TEXT, is_duplicate INTEGER)"
+        "retry_count INTEGER DEFAULT 0, error_message TEXT, error_code TEXT, filepath TEXT, is_duplicate INTEGER)"
     )
     con.executemany(
         "INSERT INTO audiobooks (asin, title, author, status, retry_count) VALUES (?, ?, ?, ?, ?)",
@@ -123,7 +123,9 @@ def retry_counter_db(tmp_path, monkeypatch):
 def _read_row(asin):
     con = db_module.get_db_connection()
     try:
-        return con.execute("SELECT status, retry_count FROM audiobooks WHERE asin = ?", (asin,)).fetchone()
+        return con.execute(
+            "SELECT status, retry_count, error_message, error_code FROM audiobooks WHERE asin = ?", (asin,)
+        ).fetchone()
     finally:
         con.close()
 
@@ -246,6 +248,44 @@ class TestRetryCounterGate:
         assert row["status"] == "DOWNLOADED"
         assert row["retry_count"] == 0
 
+    def test_license_failure_code_is_stored_and_cleared_on_success(self, retry_counter_db):
+        # error_code follows the failure write (LICENSE_DENIED here) and goes
+        # back to NULL with error_message when the book later succeeds.
+        processor = processing_logic.BookProcessor(asin="B009", job_id=1)
+        with mock.patch.object(processing_logic, "_yield_progress"):
+            processor._update_db_on_failure("audible-cli reported: error: License not granted to customer [redacted]")
+        row = _read_row("B009")
+        assert row["status"] == "ERROR"
+        assert row["error_code"] == "LICENSE_DENIED"
+
+        processor = processing_logic.BookProcessor(asin="B009", job_id=2)
+        processor.final_output_path = "/data/Author F/Foxtrot/Foxtrot.m4b"
+        with (
+            mock.patch.object(processing_logic, "_yield_progress"),
+            mock.patch.object(processor, "_verify_output_file", return_value=(True, None)),
+            mock.patch.object(processor, "_place_supplementary_pdf"),
+            mock.patch.object(processor, "_place_sidecar_files"),
+            mock.patch.object(processor, "_apply_file_timestamps"),
+            mock.patch.object(processor, "_cleanup_stale_files"),
+        ):
+            processor._finalize_success(conversion_start_time=0.0, record_eta=False)
+        row = _read_row("B009")
+        assert row["status"] == "DOWNLOADED"
+        assert row["error_message"] == ""
+        assert row["error_code"] is None
+
+    def test_generic_failure_stores_null_code(self, retry_counter_db):
+        # A later generic failure must not keep an earlier license code.
+        con = sqlite3.connect(retry_counter_db)
+        con.execute("UPDATE audiobooks SET error_code = 'LICENSE_DENIED' WHERE asin = 'B011'")
+        con.commit()
+        con.close()
+        with mock.patch.object(processing_logic, "_yield_progress"):
+            processing_logic.BookProcessor(asin="B011", job_id=1)._update_db_on_failure("ffmpeg exploded")
+        row = _read_row("B011")
+        assert row["error_message"] == "ffmpeg exploded"
+        assert row["error_code"] is None
+
 
 class TestApplyMetadataOverrides:
     """Phase 5: custom title/author become the effective display values while
@@ -286,7 +326,7 @@ def full_library_db(tmp_path, monkeypatch):
         "CREATE TABLE audiobooks ("
         "asin TEXT PRIMARY KEY, title TEXT, author TEXT, custom_title TEXT, custom_author TEXT, "
         "status TEXT, series TEXT, narrator TEXT, runtime_min INTEGER, release_date TEXT, "
-        "date_added TEXT, source TEXT, is_duplicate INTEGER)"
+        "date_added TEXT, source TEXT, is_duplicate INTEGER, error_code TEXT)"
     )
     # Schema creation lives in bin/start.sh, so the fixture mirrors its
     # `book_files` migration verbatim (v0.24.0 per-chapter splitting).
@@ -338,6 +378,23 @@ class TestGetAllBooksFileCount:
         # Only the split book is affected; its neighbours stay single-file.
         assert by_asin["B001"]["file_count"] == 0
         assert by_asin["B003"]["file_count"] == 0
+
+
+class TestGetAllBooksErrorCode:
+    """License error UI: the grid query carries error_code so a card can say
+    "License error" instead of a generic ERROR; every other book reports None."""
+
+    def test_error_code_is_surfaced(self, full_library_db):
+        con = sqlite3.connect(full_library_db)
+        con.execute("UPDATE audiobooks SET status = 'ERROR', error_code = 'LICENSE_DENIED' WHERE asin = 'B002'")
+        con.commit()
+        con.close()
+
+        by_asin = {b["asin"]: b for b in db_module.get_all_books()}
+        assert by_asin["B002"]["status"] == "ERROR"
+        assert by_asin["B002"]["error_code"] == "LICENSE_DENIED"
+        assert by_asin["B001"]["error_code"] is None
+        assert by_asin["B003"]["error_code"] is None
 
     def test_a_missing_book_files_table_does_not_break_the_library(self, full_library_db):
         # A hand-restored library.db predating the split feature has no child

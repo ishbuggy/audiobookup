@@ -1010,6 +1010,13 @@ h2 {
 .status-icon.cancelled {
     color: var(--color-text-muted);
 }
+/* A license-error item keeps its red X but also shows "License error" and the
+   (?) button, since that failure is one the user can fix themselves. */
+.processing-item.error.license-error .status-text {
+    display: block;
+    color: var(--color-accent-red);
+    font-weight: bold;
+}
 
 /* Library Controls & Grid */
 #library-controls {
@@ -1432,6 +1439,45 @@ h2 {
     color: var(--color-accent-yellow-text);
     white-space: nowrap;
     vertical-align: middle;
+}
+
+/* License-error (?) help button: next to the "License error" status pill on
+   cards and inside the job panel's status text. Borderless icon button in the
+   pill's error red; sized like the neighbouring badges. */
+.license-help {
+    display: inline-block;
+    margin-left: 0.3em;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: #721c24;
+    font-size: 1em;
+    line-height: 1;
+    cursor: pointer;
+    vertical-align: middle;
+}
+.license-help:focus-visible {
+    outline: 2px solid var(--color-input-focus-border);
+    outline-offset: 2px;
+    border-radius: 2px;
+}
+/* #721c24 is the pill's text colour on its light-pink fill; on the dark card
+   background it would vanish, so dark mode and the panel use the accent red. */
+body.dark-mode .license-help,
+.processing-item .license-help {
+    color: var(--color-accent-red);
+}
+/* Holds the "License error" pill and its (?) on one line in every view (the
+   grid card's info column would otherwise stack and stretch the button). */
+.license-status {
+    display: inline-flex;
+    align-items: center;
+    align-self: flex-start;
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+.license-status .book-card-status {
+    align-self: center;
 }
 
 /* File-count badge for split books (v0.24.0) — structure mirrors
