@@ -1017,6 +1017,11 @@ h2 {
     color: var(--color-accent-red);
     font-weight: bold;
 }
+/* The accent red is only 3.17:1 on the dark item background; this lighter red
+   reaches 5.17:1 there (WCAG AA needs 4.5:1 for text this size). */
+body.dark-mode .processing-item.error.license-error .status-text {
+    color: #ff6b6b;
+}
 
 /* Library Controls & Grid */
 #library-controls {

@@ -578,6 +578,55 @@ class TestExitZeroMissingFiles:
         aaxc_failed = [r for r in caplog.records if "Download strategy AAXC (Fast) failed:" in r.getMessage()]
         assert aaxc_failed and "License not granted" in aaxc_failed[0].getMessage()
 
+    @pytest.mark.parametrize(
+        ("aax_sidecar", "missing_label"),
+        [("chapters.json", "cover missing"), ("cover.jpg", "chapters missing")],
+    )
+    def test_aax_audio_without_a_sidecar_replaces_the_aaxc_denial(self, tmp_path, caplog, aax_sidecar, missing_label):
+        # REVIEW WF1: AAXC exits 0 having printed the license denial, with no
+        # audio. AAX then downloads the .aax but not the cover (or not the
+        # chapters), so it fails the missing-files check. The audio arrived, so
+        # Audible did hand out a download: AAX's own reason is returned.
+        def _download_proc(stdout_text):
+            proc = mock.MagicMock()
+            proc.stderr.readline.side_effect = [""]
+            proc.stdout.read.return_value = stdout_text
+            proc.wait.return_value = 0
+            return proc
+
+        temp_dir = str(tmp_path)
+        aax_entries = [_FakeDirEntry(f"{temp_dir}/book.aax"), _FakeDirEntry(f"{temp_dir}/{aax_sidecar}")]
+        procs = [_download_proc(_LICENSE_DENIED_OUTPUT), _download_proc("")]
+        current = {"entries": []}
+
+        def _popen(*_args, **_kwargs):
+            # The second download (AAX) is the one that got the audio.
+            if len(procs) == 1:
+                current["entries"] = aax_entries
+            return procs.pop(0)
+
+        metadata = subprocess.CompletedProcess(["audible", "api"], 0, '{"item": {"runtime_length_min": 60}}', "")
+        with (
+            caplog.at_level(logging.DEBUG),
+            mock.patch.object(ccl, "load_settings", return_value={}),
+            mock.patch.object(ccl.subprocess, "Popen", side_effect=_popen) as popen,
+            mock.patch.object(ccl, "_run_registered", side_effect=[metadata, metadata]),
+            mock.patch.object(ccl.process_registry, "register"),
+            mock.patch.object(ccl.process_registry, "unregister"),
+            mock.patch.object(ccl.os, "scandir", side_effect=lambda _d: iter(current["entries"])),
+            mock.patch.object(ccl, "_yield_progress"),
+        ):
+            result = ccl.prepare_book_assets("B0GYSSSJ5C", 1, temp_dir)
+
+        assert popen.call_count == 2  # AAX was still attempted
+        assert result == (
+            None,
+            f"Download/preparation failed: Missing one or more critical files after download ({missing_label}).",
+        )
+        assert classify_failure(result[1]) != LICENSE_DENIED
+        assert "audio missing" not in result[1]
+        assert "Reporting the earlier strategy's license denial instead." not in caplog.text
+
     def test_no_error_line_gives_plain_missing_files_reason(self, tmp_path):
         stdout = "The download ended with the following result:\nNew chapter files: 1\nNew cover files: 1\n"
         result, popen = self._run(tmp_path, stdout)
@@ -762,6 +811,24 @@ class TestDecryptSecretsNeverLogged:
         for secret in (self.ACTIVATION_BYTES, self.KEY, self.IV):
             assert secret not in caplog.text
             assert secret not in result[1]
+
+    def test_cleanup_with_temp_dir_deleted_under_us_raises_nothing(self, tmp_path, caplog):
+        # REVIEW M1: a timeout teardown deletes the temp dir while a decrypt has
+        # just failed. Neither the intermediate's remove nor the strategy-level
+        # listing may raise out of its except block, or the unmasked decrypt
+        # CalledProcessError would chain into a logged traceback.
+        with (
+            caplog.at_level(logging.DEBUG),
+            mock.patch.object(ccl.os.path, "exists", return_value=True),
+            mock.patch.object(ccl.os, "remove", side_effect=FileNotFoundError("gone")) as remove,
+            mock.patch.object(ccl.os, "listdir", side_effect=FileNotFoundError("gone")) as listdir,
+        ):
+            result, popen = self._run_failing_decrypts(tmp_path, "book.aax")
+        assert result == (None, "Download/preparation failed: All decryption strategies failed.")
+        assert popen.call_count == 6  # both strategies still ran after the first cleanup failed
+        assert remove.call_count == 4  # each failed decrypt tried to remove its intermediate
+        assert listdir.call_count == 2  # the strategy cleanup ran, and was skipped, twice
+        assert self.ACTIVATION_BYTES not in caplog.text
 
     def test_unparseable_activation_bytes_keep_the_output_out_of_log_and_reason(self, tmp_path, caplog):
         # The bytes are there, but a trailing line defeats the parser.

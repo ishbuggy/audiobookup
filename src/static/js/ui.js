@@ -42,8 +42,8 @@ window.showLicenseErrorHelp = function (titles) {
         intro +
         paragraph(
             plural
-                ? "This happens with titles you can listen to without owning them, such as monthly rentals. Audible lets you stream them in the app but won't hand out a download for them."
-                : "This happens with titles you can listen to without owning them, such as a monthly rental. Audible lets you stream them in the app but won't hand out a download for them.",
+                ? "This happens with some titles you can listen to without owning them, such as monthly rentals. Audible lets you stream these in the app but won't hand out a download for them."
+                : "This happens with some titles you can listen to without owning them, such as a monthly rental. Audible lets you stream these in the app but won't hand out a download for them.",
         ) +
         paragraph(
             plural

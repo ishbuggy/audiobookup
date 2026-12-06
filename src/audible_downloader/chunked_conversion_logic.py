@@ -502,9 +502,10 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
     for attempt_idx, (dl_flag, strategy_name) in enumerate(download_strategies):
         log.info(f"PREPARE ({asin}): Attempting download using strategy: {strategy_name}")
         _yield_progress(asin, f"Downloading ({strategy_name})...", 5, job_id)
-        # Set once the missing-files check below passes (audio, cover and
-        # chapters all on disk). A failure after that point is the real cause,
-        # so an earlier strategy's license denial must not replace it.
+        # Set as soon as this attempt's audio file is found on disk, whether or
+        # not the cover and chapters arrived with it. Audible did hand out a
+        # download then, so this attempt's own failure is the real cause and an
+        # earlier strategy's license denial must not replace it.
         attempt_reached_audio = False
 
         try:
@@ -643,6 +644,10 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
             json_file = _find_file_by_ext(temp_dir, [".json"])
             # Optional: not every title ships a companion PDF, so its absence is fine.
             pdf_file = _find_file_by_ext(temp_dir, [".pdf"])
+            # Before the missing-files check: a missing cover or chapter file
+            # still raises below, but with the audio here it is not a denial.
+            if raw_audio_file:
+                attempt_reached_audio = True
 
             if not all([raw_audio_file, cover_file, json_file]):
                 # audible-cli can exit 0 after swallowing a per-item failure, so
@@ -670,7 +675,6 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
                     if _is_license_denial(error_line):
                         message += _LICENSE_DENIED_HINT
                 raise FileNotFoundError(message)
-            attempt_reached_audio = True
 
             # Determine Keys
             current_decryption_args = []
@@ -839,9 +843,15 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
                     # _describe_error masks the decrypt secrets a failed ffmpeg
                     # CalledProcessError would print with its command.
                     log.warning(f"PREPARE ({asin}): Decryption strategy {dec_name} failed: {_describe_error(e)}")
-                    # Clean up failed file
-                    if os.path.exists(decrypted_master_file):
-                        os.remove(decrypted_master_file)
+                    # Clean up failed file. Guarded: an exception raised here would
+                    # chain the unmasked decrypt CalledProcessError (secrets in
+                    # its command) as its context, e.g. when a timeout teardown
+                    # deletes the temp dir between the exists() and remove().
+                    try:
+                        if os.path.exists(decrypted_master_file):
+                            os.remove(decrypted_master_file)
+                    except OSError:
+                        pass
                     continue  # Try next decryption strategy (FLAC)
 
             if not decryption_success:
@@ -899,8 +909,14 @@ def prepare_book_assets(asin, job_id, temp_dir, lossless=False):
             # wording, the denial is still the reason the user needs to see.
             if license_denied_reason is None and classify_failure(reason) == LICENSE_DENIED:
                 license_denied_reason = reason
-            # Cleanup for retry
-            for fname in os.listdir(temp_dir):
+            # Cleanup for retry. A temp dir already deleted under us (a timeout
+            # teardown) means there is nothing to clean; never let the listing
+            # raise out of this except block and chain the original error.
+            try:
+                leftover_files = os.listdir(temp_dir)
+            except OSError:
+                leftover_files = []
+            for fname in leftover_files:
                 fpath = os.path.join(temp_dir, fname)
                 try:
                     if os.path.isfile(fpath):
